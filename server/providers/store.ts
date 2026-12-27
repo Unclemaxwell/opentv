@@ -23,9 +23,8 @@ import {
 } from '../../shared/ui-preferences.ts';
 import { graphVideoDefault } from './graph-video-policy.ts';
 import { videoChoices } from '../../shared/run-review.ts';
-import { bailianReferenceAudio } from '../../shared/bailian.ts';
 import { hasReferenceMedia, referenceProtocol } from '../../shared/video-references.ts';
-import { compatibleMediaFallback, isArkMediaModel, isArkProvider, isBailianBaseUrl, missingArkKey, requiresCompatibleKey, sameCompatibleGateway } from '../../shared/compatible-provider.ts';
+import { bailianReferenceAudio, compatibleMediaFallback, isArkMediaModel, isArkProvider, isBailianBaseUrl, missingArkKey, requiresCompatibleKey, sameCompatibleGateway } from '../../shared/compatible-provider.ts';
 import { isMusicTrack, supportsCompatibleMusic } from './compatible-music.ts';
 import { compatibleSfxDefault } from './compatible-sfx.ts';
 import { accountModality, missingAccountModelMessage, requiresSpecializedModel } from '../../shared/account-models.ts';
@@ -1743,8 +1742,7 @@ export class ProviderService {
       : await this.collectModels(candidates, { modality: fallbackModality });
 
     const matchesExplicitScope = (m: ModelDescriptor): boolean => {
-      if (explicitProviderId) return m.providerId === explicitProviderId;
-      if (m.compatible?.protocol === 'bailian-video') return false;
+      if (explicitProviderId || m.compatible?.protocol === 'bailian-video') return m.providerId === explicitProviderId;
       if (!localOnly && originalExplicitProviderId === 'atlascloud') {
         return m.providerId === 'atlascloud' || m.providerKind === 'opendesign-account';
       }
@@ -2907,8 +2905,7 @@ export class ProviderService {
     if (edit) req = edit;
     checkCompatibleLimits(model, req);
     const videoMode = normalizeVideoMode(req.mode, model.id, undefined, isBailianBaseUrl(provider.baseUrl));
-    if (req.audio && videoMode === 'lipsync') assertLipsyncAudioSupport(model, provider);
-    if (req.audio && req.audio === bailianReferenceAudio(model, req.references)) req = { ...req, references: undefined };
+    if (req.audio && videoMode === 'lipsync') assertLipsyncAudioSupport(model, provider); if (req.audio && req.audio === bailianReferenceAudio(model, req.references)) req = { ...req, references: undefined };
     const confirmed = confirmedSyncRequest(req, model, provider, () => this.listProviders());
     const beforeDispatch = await validateVideoRequest(model, provider, { ...req, beforeDispatch: confirmed }, !!edit, () => this.getAgentProviderApiKey(provider));
     const referenceOnly = videoMode === 'reference-to-video';

@@ -2,8 +2,8 @@ import { videoUpscaleBase, videoUpscaleProtocol } from './video-upscale.ts';
 import { isSyncHost, syncEndpoint } from './sync-lipsync.ts';
 import { compatibleApiBase, referenceBase, referenceProtocol } from './video-references.ts';
 import type { CompatibleProtocol, ModelDescriptor, ModelModality, ProviderConfig } from './types.ts';
-import { bailianVideoSpec, isBailianVideoModelName, isBailianBaseUrl } from './bailian.ts';
-export { isBailianBaseUrl };
+import { bailianReferenceAudio, bailianVideoSpec, isBailianVideoModelName, isBailianBaseUrl } from './bailian.ts';
+export { bailianReferenceAudio, isBailianBaseUrl };
 
 export const KEY_REQUIRED_PRESETS = new Set(['openrouter', 'openai', 'gemini', 'deepseek', 'new-api', 'volcengine-ark']);
 

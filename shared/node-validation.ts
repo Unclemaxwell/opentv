@@ -770,16 +770,9 @@ export function validateResolvedNodeInputs(
         const code = upscaleInputIssue(input, videoMode, compatible);
         return code ? makeIssue(code, videoMode) : null;
       }
-      if (!node.data.referenceLinks?.length) {
-        const bailianIssue = bailianVideoValidationIssue(input, videoMode);
-        if (bailianIssue === 'valid') return null;
-        if (bailianIssue) {
-          const message = bailianIssue.modelName
-            ? `${bailianIssue.modelName} ${validationMessage('video_frame_reference_conflict', locale)}`
-            : undefined;
-          return message ? { ...makeIssue(bailianIssue.code, videoMode), message } : makeIssue(bailianIssue.code, videoMode);
-        }
-      }
+      const bailian = node.data.referenceLinks?.length ? null : bailianVideoValidationIssue(input, videoMode);
+      if (bailian === 'valid') return null;
+      if (bailian) return { ...makeIssue(bailian.code, videoMode), ...(bailian.modelName && { message: `${bailian.modelName} ${validationMessage('video_frame_reference_conflict', locale)}` }) };
       if (videoMode === 'text-to-video') {
         if (!trimmedPrompt) {
           return makeIssue('video_t2v_missing_prompt', videoMode);
