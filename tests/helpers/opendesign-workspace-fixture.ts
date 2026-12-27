@@ -122,7 +122,7 @@ export const LINK_TEXT_MODELS = [
   },
 ];
 
-export async function createTv104Fixture(t: TestContext) {
+export async function createTv104Fixture(t: TestContext, binaries?: { ffprobe?: string; ffmpeg?: string }) {
   const home = await mkdtemp(path.join(os.tmpdir(), 'opentv-7191-'));
   const runtime = manageOpenDesignFixture(t, home);
   const amr = path.join(home, '.amr');
@@ -130,6 +130,7 @@ export async function createTv104Fixture(t: TestContext) {
   loadLocalEnvOnce(home);
 
   runtime.setEnvironment({
+    FFPROBE_PATH: binaries?.ffprobe, FFMPEG_PATH: binaries?.ffmpeg,
     HOME: home,
     USERPROFILE: home,
     AMR_HOME: amr,
@@ -179,6 +180,9 @@ export async function createTv104Fixture(t: TestContext) {
 
   const state: {
     videoFault?: string;
+    taskError?: unknown;
+    videoErrorBody?: Record<string, string>;
+    rejectUpload?: boolean;
     chatAttempts: number;
     taskKeys: Set<string>;
     switchAccount: () => Promise<void>;
@@ -202,6 +206,7 @@ export async function createTv104Fixture(t: TestContext) {
     videoContent?: Buffer;
     videoReads: string[];
     freeModels?: unknown[];
+    plusModels?: unknown[];
     estimates: Array<Record<string, unknown>>;
     estimateStatus: number;
     estimateRange?: boolean;
@@ -357,7 +362,7 @@ export async function createTv104Fixture(t: TestContext) {
       if (effectiveStatus !== 200) {
         return json({ error: 'media_catalog_unavailable' }, effectiveStatus);
       }
-      const models = wsHeader === 'ws_free' ? state.freeModels ?? FREE_MEDIA_MODELS : PLUS_MEDIA_MODELS;
+      const models = wsHeader === 'ws_free' ? state.freeModels ?? FREE_MEDIA_MODELS : state.plusModels ?? PLUS_MEDIA_MODELS;
       return json({ models });
     }
 
@@ -372,6 +377,7 @@ export async function createTv104Fixture(t: TestContext) {
     }
 
     if (req.method === 'POST' && url === '/api/v1/media/uploads') {
+      if (state.rejectUpload) return json({}, 503);
       return json({ asset_id: 'first-frame', upload_url: apiUrl + '/first-frame' });
     }
     if (req.method === 'PUT' && url === '/first-frame') return json({});
@@ -385,7 +391,7 @@ export async function createTv104Fixture(t: TestContext) {
       state.submitStarted = true;
       await state.holdSubmit;
       if (res.destroyed) return;
-      if (state.rejectSubmit) return json({}, 503);
+      if (state.rejectSubmit) return json(state.videoErrorBody ?? {}, 503);
       state.taskKeys.add(String(req.headers['idempotency-key']));
       state.videoSubmissions.push({
         model: String(body.model ?? ''),
@@ -403,7 +409,7 @@ export async function createTv104Fixture(t: TestContext) {
     if (req.method === 'GET' && /^\/api\/v1\/media\/videos\/tasks\/[^/]+$/.test(url)) {
       if (state.videoCost !== undefined && wsHeader !== 'ws_plus') return json({}, 403);
       state.videoReads.push(url);
-      if (state.terminalStatus) return json({ status: state.terminalStatus });
+      if (state.terminalStatus) return json({ status: state.terminalStatus, error: state.taskError });
       const status = state.onVideoPoll?.();
       if (status || state.running) return json({ status: status ?? 'running' });
       return json({ status: 'succeeded', actual_cost_usd: state.videoCost === null ? undefined : state.videoCost ?? 0.18 });
@@ -412,7 +418,7 @@ export async function createTv104Fixture(t: TestContext) {
     if (req.method === 'GET' && /^\/api\/v1\/media\/videos\/tasks\/[^/]+\/content$/.test(url)) {
       if (state.videoCost !== undefined && wsHeader !== 'ws_plus') return json({}, 403);
       state.videoReads.push(url);
-      if (state.contentStatus) return json({}, state.contentStatus);
+      if (state.contentStatus) return json(state.videoErrorBody ?? {}, state.contentStatus);
       if (state.videoFault === 'download') {
         state.videoFault = undefined;
         return json({}, 503);

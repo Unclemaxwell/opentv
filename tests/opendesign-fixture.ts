@@ -3,6 +3,7 @@ import type { Server } from 'node:http';
 import path from 'node:path';
 import type { TestContext } from 'node:test';
 import type { LaunchOptions, Page } from 'puppeteer-core';
+import { childCompileCache } from './fixtures/compile-cache.ts';
 import { launchBrowser } from './helpers/browser.ts';
 import { clearAgentDiscoveryCache, waitForAgentDiscoveryIdle } from '../server/agents/discovery.ts';
 import { clearOpenDesignCaches } from '../server/providers/opendesign.ts';
@@ -38,11 +39,13 @@ export function manageOpenDesignFixture(t: TestContext, home: string) {
   });
 
   return {
+    mediaBatches: originalEnv.OPENTV_MEDIA_BATCHES === '1',
     setEnvironment(values: NodeJS.ProcessEnv) {
       replaceEnvironment({
         OPENTV_PRISM_ENV: 'off',
         SystemRoot: originalEnv.SystemRoot,
         NODE_TEST_CONTEXT: originalEnv.NODE_TEST_CONTEXT,
+        ...childCompileCache(originalEnv),
         ...values,
         OPENTV_CONFIG_PATH: path.join(home, 'config.json'),
       });

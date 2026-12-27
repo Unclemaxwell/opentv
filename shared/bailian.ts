@@ -24,6 +24,40 @@ export interface BailianVideoSpec {
   supportsReferenceAudio: boolean;
 }
 
+// Token Plan may echo video IDs without modality metadata. Keep text discovery
+// and replace only known video rows with the native DashScope descriptors.
+export function bailianVideoCatalog(
+  models: ModelDescriptor[],
+  opts: { providerId: string; baseUrl: string; apiKey?: string; defaultVideoModel?: string },
+  authRejectedStatus?: number,
+): ModelDescriptor[] {
+  if (!isBailianBaseUrl(opts.baseUrl)) return models;
+  const merged = new Map(models.map(model => [model.id, model]));
+  const specs = new Map(BAILIAN_VIDEO_SPECS.map(spec => [spec.id, spec]));
+  for (const model of models) {
+    const spec = bailianVideoSpec(model.id);
+    if (spec) specs.set(model.id, spec);
+  }
+  for (const spec of specs.values()) {
+    const model = bailianVideoDescriptor(spec, opts.providerId);
+    if (spec.id === opts.defaultVideoModel) model.compatible!.providerDefault = true;
+    if (authRejectedStatus || !opts.apiKey?.trim()) {
+      model.available = false;
+      model.disabledReason = model.unavailableReason = authRejectedStatus
+        ? `Provider rejected the API key (HTTP ${authRejectedStatus}).` : 'Compatible videos require an API key.';
+    }
+    merged.set(spec.id, model);
+  }
+  return [...merged.values()];
+}
+
+// The native adapter accepts a single audio track via the workflow's audioPath.
+// Leave mixed inputs and reference links to the regular review checks.
+export function bailianReferenceAudio(model: ModelDescriptor, refs?: import('./video-references.ts').VideoReferences) {
+  if (model.compatible?.protocol === 'bailian-video' && bailianVideoSpec(model.id)?.supportsReferenceAudio &&
+      refs && !refs.links.length && !refs.videos.length && refs.audio.length === 1) return refs.audio[0];
+}
+
 function integerRange(start: number, end: number): number[] {
   return Array.from({ length: end - start + 1 }, (_, index) => start + index);
 }
@@ -230,13 +264,10 @@ export function isBailianVideoNode(
 ): boolean {
   if (!bailianVideoSpec(node.data.model ?? '')) return false;
   const providerId = node.data.providerId?.trim();
-  if (providerId && NON_BAILIAN_VIDEO_PROVIDER_IDS.has(providerId)) return false;
+  if (!providerId || NON_BAILIAN_VIDEO_PROVIDER_IDS.has(providerId)) return false;
   if (models?.length) {
-    const bailianVideos = models.filter((model) =>
-      model.modality === 'video' && model.providerKind === 'openai-compatible' && Boolean(bailianVideoSpec(model.id)));
-    return providerId
-      ? bailianVideos.some((model) => model.providerId === providerId)
-      : bailianVideos.some((model) => model.available !== false);
+    return models.some(model => model.providerId === providerId && model.id === node.data.model &&
+      model.compatible?.protocol === 'bailian-video');
   }
   return true;
 }
@@ -259,6 +290,7 @@ export function bailianVideoDescriptor(spec: BailianVideoSpec, providerId: strin
     providerId,
     providerKind: 'openai-compatible',
     modality: 'video',
+    compatible: { source: 'known', protocol: 'bailian-video', declared: {} },
     categories: [...spec.categories],
     description: spec.description,
     costTier: 'standard',

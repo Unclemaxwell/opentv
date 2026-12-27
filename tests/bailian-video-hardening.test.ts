@@ -12,8 +12,9 @@ import { ProjectStore } from '../server/projects/store.ts';
 import { WorkflowExecutor } from '../server/workflows/executor.ts';
 import { bailianVideoDescriptor, bailianVideoSpec, isBailianBaseUrl } from '../shared/bailian.ts';
 import { getAllowedDurations, reconcileNodeParamsForModel } from '../shared/model-capabilities.ts';
-import { requiresCompatibleKey } from '../shared/compatible-provider.ts';
+import { compatibleVideoResolution, requiresCompatibleKey } from '../shared/compatible-provider.ts';
 import { normalizeVideoMode, validateResolvedNodeInputs } from '../shared/node-validation.ts';
+import { reviewModel } from '../shared/run-review.ts';
 import { needsProviderSetupForNode } from '../web/src/utils/providerReadiness.ts';
 import { makeValidPng, makeValidWav } from './fixtures/media.ts';
 
@@ -498,6 +499,52 @@ test('Workflow adapter submits first-frame, frame-pair and tail-only Bailian inp
   }
 });
 
+test('Bailian workflow forwards a reference audio track through compatible preflight', async (t) => {
+  const { store, executor, submits } = await workflowHarness(t);
+  const { project, canvas } = await store.createProject({ name: 'Reference audio', kind: 'video' });
+  const audio = await store.saveAssetBuffer(project.id, { filename: 'ref.wav', buffer: makeValidWav(), kind: 'audio' });
+  const source = await store.addNode(project.id, canvas.id, { type: 'audio', data: { outputAssets: [audio] } });
+  const { node } = await store.addNode(project.id, canvas.id, {
+    type: 'video', data: { model: 'happywan', providerId: 'bailian', mode: 'reference-to-video', prompt: 'fox' },
+  });
+  await store.connectNodes(project.id, canvas.id, {
+    source: source.node.id, target: node.id, sourceHandle: 'out_audio', targetHandle: 'ref_audio',
+  });
+  await executor.runNode(project.id, canvas.id, node.id);
+  assert.equal(submits[0].input.media[0].type, 'reference_audio');
+});
+
+test('Bailian checks confirmed settings and recovers an accepted order without resubmitting', async (t) => {
+  const { service, store, executor, submits } = await workflowHarness(t);
+  const { project, canvas } = await store.createProject({ name: 'Bailian recovery', kind: 'video' });
+  const { node } = await store.addNode(project.id, canvas.id, {
+    type: 'video', data: { model: 'happywan', providerId: 'bailian', mode: 'text-to-video', prompt: 'fox' },
+  });
+  const run = (resolution: string) => executor.runNode(project.id, canvas.id, node.id, {
+    expectedVideoSpecs: { [node.id]: { durationSec: 5, resolution } },
+  });
+  await assert.rejects(run('720p'), /Video settings changed/);
+  assert.equal(submits.length, 0);
+  const controller = new AbortController();
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
+    const response = await fetch(input, init);
+    if (String(input) === submitUrl) controller.abort();
+    return response;
+  });
+  await assert.rejects(executor.runNode(project.id, canvas.id, node.id, {
+    signal: controller.signal, expectedVideoSpecs: { [node.id]: { durationSec: 5, resolution: '1080p' } },
+  }));
+  const order = (await store.getProject(project.id)).videoOrders![0];
+  assert.equal(order.taskId, 'task-1');
+  assert.equal(order.status, 'pending');
+  assert.equal(order.take.resolution, '1080p');
+  assert.deepEqual(order.compatible, { providerId: 'bailian', protocol: 'bailian-video' });
+  const resumed = new WorkflowExecutor(store, createWorkflowProviderAdapter(service));
+  assert.equal((await resumed.recoverVideoOrder(project.id, order.id)).status, 'saved');
+  assert.equal(submits.length, 1);
+});
+
 test('Bailian still rejects genuine extra references in frame modes and accepts a repeated selected frame', async (t) => {
   let submits = 0;
   t.mock.method(globalThis, 'fetch', async (input: string | URL) => {
@@ -609,6 +656,7 @@ test('Bailian catalog keeps a 401-rejected key unavailable during backoff and re
   };
   assert.equal(needsProviderSetupForNode(node, account, providers, true, second), true);
   assert.equal(needsProviderSetupForNode(node, account, providers, true, []), false);
+  assert.equal(compatibleVideoResolution(undefined, providers.find(p => p.id === providerId), node.data.model), '1080p');
 
   authorized = true;
   const recovered = await listCompatibleModels({ providerId, baseUrl, apiKey: `${key}-reject-401`, forceRefresh: true, retry: 'manual' });
@@ -641,7 +689,7 @@ test('Bailian catalog keeps a 403-rejected key unavailable during backoff', asyn
   assert.equal(second.find((entry) => entry.id === 'happywan')?.available, false);
 });
 
-test('unpinned happywan-prime stays on AtlasCloud unless Bailian advertises a usable Prime model', async (t) => {
+test('unpinned happywan-prime stays on AtlasCloud even when Bailian advertises Prime', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'opentv-bailian-alias-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const service = new ProviderService(path.join(root, 'config.json'));
@@ -659,10 +707,10 @@ test('unpinned happywan-prime stays on AtlasCloud unless Bailian advertises a us
   assert.equal(atlas.provider.id, 'atlascloud');
   assert.equal(atlas.model.id, 'alibaba/happywan-prime/image-to-video');
 
-  // When Bailian's catalog does advertise Prime, the unpinned alias prefers Bailian.
   bailianCatalog = ['happywan', 'happywan-prime'];
   await service.listModels({ refresh: true });
-  const bailian = await service.resolveModel('happywan-prime', 'video');
+  assert.equal((await service.resolveModel('happywan-prime', 'video')).provider.id, 'atlascloud');
+  const bailian = await service.resolveModel('happywan-prime', 'video', 'bailian');
   assert.equal(bailian.provider.id, 'bailian');
   assert.equal(bailian.model.id, 'happywan-prime');
 });
@@ -675,6 +723,9 @@ test('Bailian-pinned validation exceptions do not leak to AtlasCloud-pinned happ
       model: 'happywan', providerId, mode: 'first-last-frame',
     },
   });
+  const catalog = [bailianVideoDescriptor(bailianVideoSpec('happywan')!, 'bailian')];
+  assert.equal(reviewModel(node('bailian'), catalog)?.providerId, 'bailian');
+  assert.equal(reviewModel(node(''), catalog)?.providerId, 'atlascloud');
   const tailOnly = {
     combinedPrompt: 'test', directImageCount: 1, hasDirectFirstFrame: false, hasDirectLastFrame: true,
     directVideoCount: 0, directAudioCount: 0,

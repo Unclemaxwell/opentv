@@ -117,9 +117,8 @@ test('Bailian HappyWan resolves as video and submits the native DashScope async 
   assert.equal(resolved.provider.id, 'bailian');
   assert.equal(resolved.model.id, 'happywan');
   assert.equal(resolved.model.modality, 'video');
-  const bare = await service.resolveModel('happywan', 'video');
-  assert.equal(bare.provider.id, 'bailian');
-  assert.equal(bare.model.id, 'happywan');
+  await assert.rejects(service.resolveModel('happywan', 'video'));
+  await assert.rejects(service.resolveModel('wan3.0-video', 'video'));
 
   const result = await service.generateVideo({
     model: 'happywan',
@@ -150,12 +149,12 @@ test('Bailian HappyWan resolves as video and submits the native DashScope async 
   assert.equal(poll.headers.get('authorization'), `Bearer ${key}`);
 });
 
-test('unpinned happywan prefers the enabled Bailian provider over the AtlasCloud alias, and prompt-only defaults to t2v', async (t) => {
+test('unpinned happywan retains the AtlasCloud alias and explicit Bailian prompt-only defaults to t2v', async (t) => {
   const { service, calls } = await setup(t);
   await service.upsertProvider({ id: 'atlascloud', kind: 'atlascloud', enabled: true, apiKey: 'atlas-key' });
   const resolved = await service.resolveModel('happywan', 'video', undefined, undefined, { mode: 'text-to-video' });
-  assert.equal(resolved.provider.id, 'bailian');
-  assert.equal(resolved.model.id, 'happywan');
+  assert.equal(resolved.provider.id, 'atlascloud');
+  assert.equal(resolved.model.id, 'alibaba/happywan/image-to-video');
 
   const result = await service.generateVideo({ model: 'happywan', providerId: 'bailian', prompt: 'A fox in snow' });
   assert.equal(result.predictionId, 'task-1');
@@ -167,7 +166,7 @@ test('unpinned happywan prefers the enabled Bailian provider over the AtlasCloud
   assert.equal(submit.parameters.reference_task_type, 'auto');
 });
 
-test('unpinned happywan stays routed to Bailian when another compatible catalog fails', async (t) => {
+test('pinned happywan stays routed to Bailian when another compatible catalog fails', async (t) => {
   const { service } = await setup(t);
   await service.upsertProvider({
     id: 'failing-relay',
@@ -176,7 +175,7 @@ test('unpinned happywan stays routed to Bailian when another compatible catalog 
     baseUrl: 'https://failing-relay.example/v1',
     apiKey: 'relay-key',
   });
-  const resolved = await service.resolveModel('happywan', 'video');
+  const resolved = await service.resolveModel('happywan', 'video', 'bailian');
   assert.equal(resolved.provider.id, 'bailian');
   assert.equal(resolved.model.id, 'happywan');
 });
@@ -376,7 +375,7 @@ test('Bailian OSS image, video and audio references survive service validation',
   ]);
 });
 
-test('only credential-ready Bailian providers take over implicit happywan routing', async (t) => {
+test('explicit happywan selection requires a credential-ready Bailian provider', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'bailian-routing-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const service = new ProviderService(path.join(root, 'config.json'));
@@ -393,7 +392,9 @@ test('only credential-ready Bailian providers take over implicit happywan routin
   const atlas = await service.resolveModel('happywan', 'video');
   assert.equal(atlas.provider.id, 'atlascloud');
   await service.upsertProvider({ id: 'bailian-ready', kind: 'openai-compatible', enabled: true, baseUrl, apiKey: 'sk-ready' });
-  const bailian = await service.resolveModel('happywan', 'video');
+  assert.equal((await service.resolveModel('happywan', 'video')).provider.id, 'atlascloud');
+  await assert.rejects(service.resolveModel('happywan', 'video', 'bailian'));
+  const bailian = await service.resolveModel('happywan', 'video', 'bailian-ready');
   assert.equal(bailian.provider.id, 'bailian-ready');
   assert.equal(bailian.model.id, 'happywan');
 });
@@ -439,8 +440,8 @@ test('Bailian local reference video is flagged by canvas validation; reference a
     type: 'video', data: { model: 'happywan', providerId: 'bailian', mode: 'reference-to-video', prompt: 'Use all references' },
   });
   await store.connectNodes(project.id, canvas.id, { source: imageSource.node.id, target: target.node.id, sourceHandle: 'out_image', targetHandle: 'ref_image' });
-  await store.connectNodes(project.id, canvas.id, { source: videoSource.node.id, target: target.node.id, sourceHandle: 'out_video', targetHandle: 'video' });
-  await store.connectNodes(project.id, canvas.id, { source: audioSource.node.id, target: target.node.id, sourceHandle: 'out_audio', targetHandle: 'audio' });
+  await store.connectNodes(project.id, canvas.id, { source: videoSource.node.id, target: target.node.id, sourceHandle: 'out_video', targetHandle: 'ref_video' });
+  await store.connectNodes(project.id, canvas.id, { source: audioSource.node.id, target: target.node.id, sourceHandle: 'out_audio', targetHandle: 'ref_audio' });
 
   const withLocalVideo = await store.getCanvas(project.id, canvas.id);
   const localIssue = validateCanvasNodeInputs(withLocalVideo, withLocalVideo.nodes.find((node) => node.id === target.node.id)!, { models: [] });

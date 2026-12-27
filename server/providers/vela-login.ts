@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { AUTH_STAGES, type AuthStage, type LoginDiagnostics, type LoginError } from '../../shared/account-login.ts';
+import type { AccountStatus } from '../../shared/types.ts';
 import type { OpenTvHookId } from '../../shared/tracking-config.ts';
 import { createLinkCatalog } from './link.ts';
 
@@ -27,6 +28,7 @@ export interface AccountLoginFinishRecord {
 export class VelaLoginProgress {
   stage?: AuthStage;
   browserFailed = false;
+  private createFailed = false;
   private browserOpened = false;
   private networkPhase?: LoginDiagnostics['auth_network_phase'];
   private networkReason?: LoginDiagnostics['auth_network_reason'];
@@ -43,6 +45,13 @@ export class VelaLoginProgress {
     };
   }
 
+  terminalError(loginError: LoginError, source: LoginDiagnostics['auth_stop_source']) {
+    return {
+      loginError,
+      ...(source === 'connector' && this.createFailed ? { loginCreateFailed: true } : {}),
+    };
+  }
+
   failure?: LoginError;
   private legacyFailure?: LoginError;
 
@@ -55,6 +64,7 @@ export class VelaLoginProgress {
         if (frame?.schema_version !== 1 || frame.auth_attempt_id !== attemptId ||
             !AUTH_STAGES.includes(frame.stage) || !['started', 'success', 'failed'].includes(frame.result)) return;
         this.stage = frame.stage;
+        this.createFailed = frame.stage === 'device_auth_create_result' && frame.result === 'failed';
         if (frame.stage === 'browser_open_result' && frame.result === 'success') this.browserOpened = true;
         if (frame.result === 'failed' && frame.error_kind === 'network_error') {
           if (frame.stage === 'device_auth_create_result') this.networkPhase = 'create';
@@ -107,6 +117,7 @@ export class VelaLoginProgress {
 }
 
 export interface PendingLoginState {
+  readonly expiresAt: number;
   id: string;
   cleanup: Promise<void>;
   readonly exited: boolean;
@@ -114,16 +125,32 @@ export interface PendingLoginState {
   onVerified?: (tokenHash: string | undefined) => void;
   progress: VelaLoginProgress;
   authUrl?: string;
-  error?: LoginError;
+  error?: ReturnType<VelaLoginProgress['terminalError']>;
   stop: (reason: LoginError, source?: LoginDiagnostics['auth_stop_source']) => void;
 }
 
+// A suspended machine can advance wall time without firing the Node timer.
+export function expireLogin(login: PendingLoginState | null) {
+  if (login && Date.now() >= login.expiresAt) login.stop('timeout', 'login_deadline');
+}
+
 export function loginFields(login: PendingLoginState) {
+  const loginRemainingMs = Math.max(0, login.expiresAt - Date.now());
   return {
-    loginPending: true, loginId: login.id,
-    ...(!login.exited && login.authUrl ? { authUrl: login.authUrl } : {}),
+    loginPending: true, loginId: login.id, loginRemainingMs,
+    ...(!login.exited && loginRemainingMs > 0 && login.authUrl ? { authUrl: login.authUrl } : {}),
     ...(login.progress.browserFailed ? { browserOpenFailed: true } : {}),
   };
+}
+
+// A superseded read may reuse account data, but the login can expire or change while it waits.
+export function refreshLoginFields(status: AccountStatus, login: PendingLoginState | null, error: PendingLoginState['error']): AccountStatus {
+  if (status.signedIn || (!status.loginPending && !login)) return status;
+  const account = { ...status };
+  for (const key of ['loginPending', 'loginId', 'loginRemainingMs', 'authUrl', 'browserOpenFailed', 'loginError', 'loginCreateFailed'] as const) {
+    delete account[key];
+  }
+  return { ...account, ...(login ? loginFields(login) : error) };
 }
 
 // What sign in again after a 401 must replace, captured when it starts. Only a

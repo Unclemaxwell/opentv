@@ -1,6 +1,8 @@
+import { magnificVideo } from '../../../shared/video-upscale.ts';
 import type { AccountStatus, CanvasNode, ModelDescriptor, ProviderConfig } from '../../../shared/types.ts';
-import { compatibleVideoProtocol, permitsOpenAIVideo, isArkProvider, missingArkKey, requiresCompatibleKey } from '../../../shared/compatible-provider.ts';
+import { compatibleVideoProtocol, permitsOpenAIVideo, isArkProvider, isManualCompatibleModel, missingArkKey, requiresCompatibleKey } from '../../../shared/compatible-provider.ts';
 import { bailianVideoSpec, isBailianBaseUrl } from '../../../shared/bailian.ts';
+import { normalizeVideoMode } from '../../../shared/node-validation.ts';
 import { isLocalCodingAgentModel } from '../../../shared/local-agent-models.ts';
 
 const LOCAL_ONLY_NODE_TYPES = new Set<CanvasNode['type']>([
@@ -61,15 +63,28 @@ function isCompatibleVideoReady(
   if (!baseUrl || (!provider.hasApiKey && !provider.apiKey?.trim())) return false;
   const nodeModel = node?.data.model?.trim();
   if (node?.data.providerId && node.data.providerId !== provider.id) return false;
+  if (isBailianBaseUrl(baseUrl) && node && !node.data.providerId && !nodeModel?.startsWith(provider.id + '/')) return false;
   const matches = (model: ModelDescriptor) => !nodeModel || nodeModel === model.id ||
     nodeModel === provider.id + '/' + model.id || model.aliases?.some(alias => alias.toLowerCase() === nodeModel.toLowerCase());
   const available = (model: ModelDescriptor) => {
-    const protocol = compatibleVideoProtocol(provider.id, baseUrl, model.id);
-    if (protocol === 'openai-videos' && !permitsOpenAIVideo(model.id, model.compatible?.declared.protocol)) return false;
+    const info = model.compatible;
+    const protocol = compatibleVideoProtocol(provider.id, baseUrl, model.id, info?.declared?.protocol);
+    const mode = normalizeVideoMode(node?.data.mode, nodeModel);
+    if (mode === 'lipsync' && protocol !== 'sync-lipsync') return false;
+    if (protocol === 'sync-lipsync' && (node && mode !== 'lipsync' ||
+        info?.declared?.maxInputVideos === 0 || info?.declared?.maxInputAudios === 0 || model.capabilities?.maxInputVideos === 0)) return false;
+    // Older automatic overrides stored 'unsupported' before the catalog was resolved.
+    const expected = info?.source === 'manual' ? info.declared?.protocol : info?.protocol;
+    if (protocol === 'openrouter-video-upscale' || protocol === 'runway-video-upscale') {
+      if ((expected && expected !== protocol) || info?.declared.maxInputVideos === 0 || model.capabilities?.maxInputVideos === 0 ||
+          (node && (node.data.mode !== 'upscale' || node.data.providerId !== provider.id))) return false;
+    }
+    if (node?.data.mode === 'upscale' && protocol !== 'openrouter-video-upscale' && protocol !== 'runway-video-upscale') return false;
+    if (protocol === 'openai-videos' && !permitsOpenAIVideo(model.id, info?.declared?.protocol)) return false;
     return model.modality === 'video' && model.available !== false && protocol !== 'unsupported' &&
-      (!model.compatible || model.compatible.protocol === protocol);
+      info?.declared?.available !== false && (!expected || expected === protocol);
   };
-  const manual = provider.customModels?.filter(matches) ?? [];
+  const manual = provider.customModels?.filter(model => isManualCompatibleModel(model) && matches(model)) ?? [];
   if (nodeModel && manual.length && !manual.some(available)) return false;
   const catalog = models?.filter(model => model.providerId === provider.id);
   if (catalog?.length) return catalog.some(model => matches(model) && available(model));
@@ -90,16 +105,20 @@ function providerCoversNodeType(
   models?: readonly ModelDescriptor[],
 ): boolean {
   if (!isRemoteByokReady(provider)) return false;
+  if (provider.kind === 'runway') return node?.data.providerId === provider.id &&
+    (nodeType === 'image' || (nodeType === 'video' && node.data.model === magnificVideo && node.data.mode === 'upscale'));
   if (nodeType === 'video' && provider.kind === 'openai-compatible') {
     return isCompatibleVideoReady(provider, node, models);
   }
   // Media-only providers (fal / wavespeed) do not support text/script/director LLM runs.
   if (
     (nodeType === 'text' || nodeType === 'script' || nodeType === 'director') &&
-    (provider.kind === 'fal' || provider.kind === 'wavespeed')
+    (provider.kind === 'fal' || provider.kind === 'wavespeed' || provider.kind === 'imagineart')
   ) {
     return false;
   }
+  // ImagineArt has no audio models either.
+  if (nodeType === 'audio' && provider.kind === 'imagineart') return false;
   return true;
 }
 
@@ -119,6 +138,7 @@ export function setupProvider(node: CanvasNode | undefined, providers: readonly 
   if (missingArkKey(providers, node.type, model, providerId)) return 'Volcengine Ark';
   if (model.startsWith('fal:')) return 'fal.ai';
   if (model.startsWith('wavespeed:')) return 'WaveSpeed';
+  if (model.startsWith('imagineart:')) return 'ImagineArt';
   if (node.type === 'video' && /^minimax\/h3/.test(model) && (!providerId || providerId === 'atlascloud')) return 'AtlasCloud';
 }
 

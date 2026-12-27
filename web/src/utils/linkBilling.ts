@@ -1,5 +1,5 @@
 import { safeRechargeUrl, type LinkBilling } from '../../../shared/link-billing.ts';
-import { isOpenDesignVideoDownloadError } from '../../../shared/video-download-error.ts';
+import { isOpenDesignVideoDownloadError } from '../../../shared/video-download-phase.ts';
 import { ApiError } from '../api/job-poll.ts';
 
 export function parseLinkBilling(raw: unknown): LinkBilling | undefined {
@@ -9,7 +9,7 @@ export function parseLinkBilling(raw: unknown): LinkBilling | undefined {
   return {
     code: billing.code,
     ...(typeof billing.resetAt === 'string' && billing.resetAt ? { resetAt: billing.resetAt } : {}),
-    rechargeUrl: safeRechargeUrl(billing.rechargeUrl),
+    rechargeUrl: safeRechargeUrl(billing.rechargeUrl, ''),
   };
 }
 

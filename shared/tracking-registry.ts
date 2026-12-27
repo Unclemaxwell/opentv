@@ -18,6 +18,10 @@
 
 import type { OpenTvTrackingPage } from './tracking-config.ts';
 
+export function agentBalanceExposure(preflight: boolean) {
+  return { option_value: preflight ? 'preflight' : 'server_402' };
+}
+
 export const TRACKING_UI_TIERS = ['core', 'navigation', 'utility'] as const;
 export type TrackingUiTier = (typeof TRACKING_UI_TIERS)[number];
 
@@ -134,6 +138,7 @@ export const UI_CLICK_REGISTRY = {
     view_detail: { tier: 'core', navTarget: 'modal' },
     install_skill: { tier: 'core', navTarget: 'none' },
     toggle_skill: { tier: 'core', navTarget: 'none' },
+    create_custom_skill: { tier: 'core', navTarget: 'none' },
     import_custom_skill: { tier: 'core', navTarget: 'none' },
     mount_skill: { tier: 'core', navTarget: 'none' },
   },

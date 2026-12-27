@@ -1,15 +1,11 @@
+import { videoUpscaleProtocol } from './video-upscale.ts';
+import { runwayModelId } from './runway-id.ts';
 import { agnesVideoResolutions, requiresCompatibleKey } from './compatible-provider.ts';
 import { DEFAULT_MODEL_BY_MODALITY } from './model-defaults.ts';
 import { atlasUpscaler } from './atlas-upscaler.ts';
 import { canUseBuiltInVoice, speechSelection, type SpeechData } from './speech-selection.ts';
 import type {
-  AspectRatio,
-  CanvasNodeData,
-  ModelDescriptor,
-  ModelModality,
-  ModelOutputProfile,
-  NodeType,
-  ProviderConfig,
+  AspectRatio, CanvasNodeData, ModelDescriptor, ModelModality, ModelOutputProfile, NodeType, ProviderConfig,
 } from './types.ts';
 
 export { getSpeechVoices, resolveSpeechVoice, speechVoiceState, speechVoiceLabel } from './speech-voices.ts';
@@ -21,9 +17,7 @@ export const NODE_RESOLUTIONS = ['480p', '720p', '1080p', '1k', '1.5k', '2k', '3
 const DEFAULT_ASPECT_RATIOS: AspectRatio[] = ['auto', '9:16', '16:9', '1:1'];
 const COMMON_ASPECT_ORDER = ['auto', '9:16', '16:9', '1:1', '3:4', '4:3', '2:3', '3:2', '4:5', '5:4', '21:9', '9:21'];
 
-export function isModelAvailable(
-  model?: Pick<ModelDescriptor, 'available'> | null,
-): boolean {
+export function isModelAvailable(model?: Pick<ModelDescriptor, 'available'> | null): boolean {
   return model != null && model.available !== false;
 }
 
@@ -61,32 +55,22 @@ export function getActiveImageProfiles(
 ): { profiles: ModelOutputProfile[]; defaultProfile?: ModelOutputProfile } {
   const caps = model?.capabilities;
   if (!caps) return { profiles: [] };
-  const isEdit = mode === 'image-to-image' || mode === 'edit' || mode === 'multi_ref_i2i';
-  if (isEdit && caps.imageEditProfiles?.length) {
+  const edit = canonicalizeImageMode(mode) === 'image-to-image';
+  if (edit && (caps.strictImageSize || caps.imageEditProfiles?.length)) {
     return {
-      profiles: caps.imageEditProfiles,
-      defaultProfile: caps.defaultImageEditProfile ?? caps.defaultImageProfile,
+      profiles: caps.imageEditProfiles ?? [],
+      defaultProfile: caps.defaultImageEditProfile ?? (caps.strictImageSize ? undefined : caps.defaultImageProfile),
     };
   }
-  if (caps.imageProfiles?.length) {
-    return {
-      profiles: caps.imageProfiles,
-      defaultProfile: caps.defaultImageProfile,
-    };
-  }
-  return { profiles: [] };
+  return caps.strictImageSize || caps.imageProfiles?.length
+    ? { profiles: caps.imageProfiles ?? [], defaultProfile: caps.defaultImageProfile }
+    : { profiles: [] };
 }
 
 function sortAspectRatios(ratios: string[]): string[] {
-  const unique = Array.from(new Set(ratios.filter(Boolean)));
-  return unique.sort((a, b) => {
-    const ia = COMMON_ASPECT_ORDER.indexOf(a);
-    const ib = COMMON_ASPECT_ORDER.indexOf(b);
-    if (ia !== -1 && ib !== -1) return ia - ib;
-    if (ia !== -1) return -1;
-    if (ib !== -1) return 1;
-    return a.localeCompare(b);
-  });
+  const unique = new Set(ratios.filter(Boolean));
+  const common = COMMON_ASPECT_ORDER.filter(ratio => unique.delete(ratio));
+  return [...common, ...Array.from(unique).sort((a, b) => a.localeCompare(b))];
 }
 
 export function getAllowedAspectRatios(
@@ -101,18 +85,10 @@ export function getAllowedAspectRatios(
       const ratios = profiles.map((p) => p.aspectRatio);
       return sortAspectRatios(['auto', ...ratios]);
     }
-    if (model?.capabilities?.aspectRatios?.length) {
-      const mapped = model.capabilities.aspectRatios.map((r) => (r === 'adaptive' ? 'auto' : r));
-      return sortAspectRatios(mapped);
-    }
-    return [...DEFAULT_ASPECT_RATIOS];
   }
-  if (nodeType === 'video') {
-    if (model?.capabilities?.aspectRatios?.length) {
-      const mapped = model.capabilities.aspectRatios.map((r) => (r === 'adaptive' ? 'auto' : r));
-      return sortAspectRatios(mapped);
-    }
-    return [...DEFAULT_ASPECT_RATIOS];
+  if (nodeType === 'image' || nodeType === 'video') {
+    const ratios = model?.capabilities?.aspectRatios;
+    if (ratios?.length) return sortAspectRatios(ratios.map(r => r === 'adaptive' ? 'auto' : r));
   }
   return [...DEFAULT_ASPECT_RATIOS];
 }
@@ -123,7 +99,7 @@ export function getAllowedResolutions(
   aspectRatio?: string,
   mode?: string,
 ): string[] {
-  if (atlasUpscaler(model)) return model?.capabilities?.resolutions ?? [];
+  if (atlasUpscaler(model) || videoUpscaleProtocol(model?.id) || model?.providerKind === 'runway') return model?.capabilities?.resolutions ?? [];
   if (nodeType === 'image') {
     const { profiles } = getActiveImageProfiles(model, mode);
     if (profiles.length > 0) {
@@ -224,6 +200,7 @@ export function reconcileNodeParamsForModel(
   nodeType: NodeType,
   current: NodeModelParams & Pick<CanvasNodeData, 'mode'>,
   model?: ModelDescriptor,
+  intent: 'restore' | 'select' = 'restore',
 ): NodeModelParams {
   const patch: NodeModelParams = {};
   if (nodeType === 'audio' && model) {
@@ -234,15 +211,12 @@ export function reconcileNodeParamsForModel(
     }
   }
   if (nodeType !== 'image' && nodeType !== 'video') return patch;
-  if (atlasUpscaler(model)) return patch;
+  if (atlasUpscaler(model) || videoUpscaleProtocol(model?.id) || model?.providerKind === 'runway') return patch;
 
   const caps = model?.capabilities;
-  if (nodeType === 'image' && caps?.strictImageSize && (
-    (current.resolution && !caps.resolutions?.includes(current.resolution.toUpperCase())) ||
-    (current.aspectRatio && !caps.aspectRatios?.includes(current.aspectRatio))
-  )) {
-    return patch;
-  }
+  // Restoring a saved strict request must never silently change the intended output.
+  const strict = nodeType === 'image' && caps?.strictImageSize;
+  if (strict && intent === 'restore') return patch;
   const allowedRatios = getAllowedAspectRatios(nodeType, model, current.mode);
 
   let effectiveRatio: string | undefined = current.aspectRatio;
@@ -252,12 +226,14 @@ export function reconcileNodeParamsForModel(
         ? getActiveImageProfiles(model, current.mode).defaultProfile?.aspectRatio ?? caps?.defaultAspectRatio
         : caps?.defaultAspectRatio;
     const defRatio = defRatioRaw === 'adaptive' ? 'auto' : defRatioRaw;
-    const nextRatio = (defRatio && allowedRatios.includes(defRatio) ? defRatio : allowedRatios[0]) as AspectRatio;
+    const fixed = strict && allowedRatios.find(ratio => ratio !== 'auto');
+    const nextRatio = (defRatio && allowedRatios.includes(defRatio) ? defRatio : fixed || allowedRatios[0]) as AspectRatio;
     patch.aspectRatio = nextRatio;
     effectiveRatio = nextRatio;
   }
 
   if (nodeType === 'image') {
+    if (caps?.omitSizeOnAuto && effectiveRatio === 'auto') return patch;
     const { profiles, defaultProfile } = getActiveImageProfiles(model, current.mode);
     const allowedRes = getAllowedResolutions('image', model, effectiveRatio, current.mode);
     const normalizedCurrent = normalizeImageResolution(current.resolution);
@@ -275,8 +251,9 @@ export function reconcileNodeParamsForModel(
         isVideoResolution(current.resolution) ||
         !current.resolution)
     ) {
+      const profileMatches = !strict || defaultProfile?.aspectRatio === effectiveRatio;
       const preferredDefault =
-        findResolutionMatch(allowedRes, defaultProfile?.resolution) ??
+        findResolutionMatch(allowedRes, profileMatches ? defaultProfile?.resolution : undefined) ??
         findResolutionMatch(allowedRes, caps?.defaultResolution) ??
         allowedRes[0];
       if (preferredDefault && current.resolution !== preferredDefault) {
@@ -286,9 +263,9 @@ export function reconcileNodeParamsForModel(
     return patch;
   }
 
-  if (current.generateAudio && model?.providerKind === 'openai-compatible' && model.supportsAudioOutput === false) {
-    patch.generateAudio = false;
-  }
+  const compatible = model?.providerKind === 'openai-compatible';
+  if (compatible && current.generateAudio && model.supportsAudioOutput === false) patch.generateAudio = false;
+  if (compatible && isModelAvailable(model) && !current.generateAudio && model.compatible?.audioControl === 'always-on') patch.generateAudio = true;
   if (caps?.resolutions?.length) {
     const allowedRes = getAllowedResolutions('video', model, effectiveRatio);
     const matchedRes = findResolutionMatch(allowedRes, current.resolution);
@@ -1035,7 +1012,7 @@ function hasCredentialedNonAtlasProvider(
     const matchesProvider = p.id ? p.id === model.providerId : p.kind === model.providerKind;
     if (!matchesProvider) return false;
     if (p.kind === 'local-video') return true;
-    if (p.kind === 'fal' || p.kind === 'wavespeed') {
+    if (p.kind === 'fal' || p.kind === 'wavespeed' || p.kind === 'imagineart' || p.kind === 'runway') {
       return Boolean(p.hasApiKey || p.apiKey?.trim());
     }
     if (p.kind === 'openai-compatible') {
@@ -1075,9 +1052,14 @@ export function selectMediaModel(
   const atlasHasKey = providers.some(
     (p) => p.kind === 'atlascloud' && p.enabled && Boolean(p.hasApiKey || p.apiKey?.trim()),
   );
-  const allModalityModels = models.filter((m) => m.modality === modality);
-  const availablePool = allModalityModels.filter(isModelAvailable);
   const normalizedMode = (mode ?? '').trim().toLowerCase();
+  const runway = modality === 'image' && normalizedMode === 'upscale' &&
+    providers.some(p => p.kind === 'runway' && p.enabled && (p.hasApiKey || p.apiKey?.trim()));
+  const allModalityModels = models.filter(m => m.modality === modality && (videoUpscaleProtocol(m.id)
+    ? normalizedMode === 'upscale' : m.providerKind !== 'runway' || runway));
+  const availablePool = allModalityModels.filter(isModelAvailable);
+  const upscale = runway && !atlasHasKey && availablePool.find(m => m.id === runwayModelId && m.providerKind === 'runway');
+  if (upscale) return upscale;
   const isGenericMode = GENERIC_DEFAULT_MODES.has(normalizedMode);
   const isSpecialized = SPECIALIZED_MEDIA_MODES.has(normalizedMode);
 

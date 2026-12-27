@@ -1,10 +1,21 @@
+import { videoUpscaleBase, videoUpscaleProtocol } from './video-upscale.ts';
+import { isSyncHost, syncEndpoint } from './sync-lipsync.ts';
+import { compatibleApiBase, referenceBase, referenceProtocol } from './video-references.ts';
 import type { CompatibleProtocol, ModelDescriptor, ModelModality, ProviderConfig } from './types.ts';
-import { isBailianVideoModelName, isBailianBaseUrl } from './bailian.ts';
+import { bailianVideoSpec, isBailianVideoModelName, isBailianBaseUrl } from './bailian.ts';
 export { isBailianBaseUrl };
 
 export const KEY_REQUIRED_PRESETS = new Set(['openrouter', 'openai', 'gemini', 'deepseek', 'new-api', 'volcengine-ark']);
 
-const seedanceId = /^(?:doubao-)?seedance(?:[-.]|$)/i;
+// Older hand-written entries predate compatible metadata. All other stored
+// descriptors are snapshots unless the user explicitly declared them.
+export function isManualCompatibleModel(model: ModelDescriptor): boolean {
+  return !model.compatible || model.compatible.source === 'manual';
+}
+
+export { sameCompatibleGateway, runwayFrameCapabilities, unsupportedRunwayRatio } from './compatible-declarations.ts';
+
+const seedanceId = /^(?:(?:doubao|dreamina)-)?seedance(?:[-.]|$)/i;
 
 export function isSeedanceModel(model: string): boolean {
   return model.trim().replace(/^opendesign:/i, '').split('/').some(part => seedanceId.test(part));
@@ -13,11 +24,17 @@ export function isSeedanceModel(model: string): boolean {
 export function isArkProvider(providerId: string, baseUrl: string): boolean {
   const endpoint = URL.parse(baseUrl);
   return /^(?:volcengine-)?ark(?:-|$)/i.test(providerId) ||
-    Boolean(endpoint && /^ark\.[\w-]+\.volces\.com$/i.test(endpoint.hostname));
+    Boolean(endpoint && /^ark\.[\w-]+\.(?:volces|bytepluses)\.com$/i.test(endpoint.hostname));
 }
 
 export function requiresCompatibleKey(id: string, baseUrl = ''): boolean {
-  return KEY_REQUIRED_PRESETS.has(id) || isArkProvider(id, baseUrl) || isAgnesEndpoint(baseUrl) || isBailianBaseUrl(baseUrl);
+  return KEY_REQUIRED_PRESETS.has(id) || isArkProvider(id, baseUrl) || isAgnesEndpoint(baseUrl) || isRunwayEndpoint(baseUrl) || isSyncHost(baseUrl) || isBailianBaseUrl(baseUrl);
+}
+
+export function isRunwayEndpoint(baseUrl: string) {
+  const url = URL.parse(compatibleApiBase(baseUrl));
+  return Boolean(url && url.origin === 'https://api.dev.runwayml.com' && !url.username && !url.password &&
+    !url.href.includes('?') && !url.href.includes('#') && url.pathname.replace(/\/+$/, '') === '/v1');
 }
 
 function isAgnesEndpoint(baseUrl: string): boolean {
@@ -58,9 +75,10 @@ export function compatibleVideoResolution(model?: ModelDescriptor, provider?: Pr
   const raw = modelId?.trim() || provider.defaultVideoModel?.trim();
   if (!raw) return;
   const id = raw.startsWith(provider.id + '/') ? raw.slice(provider.id.length + 1) : raw;
+  if (isBailianBaseUrl(provider.baseUrl)) return bailianVideoSpec(id)?.defaultResolution;
   const manual = provider.customModels?.find(m => m.id === id || m.aliases?.some(a => a.toLowerCase() === id.toLowerCase()));
   return agnesVideoFeatures(provider.baseUrl, manual?.id ?? id)?.capabilities.defaultResolution ??
-    manual?.capabilities?.defaultResolution;
+    (manual && isManualCompatibleModel(manual) ? manual.capabilities?.defaultResolution : undefined);
 }
 
 export function permitsOpenAIVideo(id: string, declared?: CompatibleProtocol) {
@@ -68,11 +86,39 @@ export function permitsOpenAIVideo(id: string, declared?: CompatibleProtocol) {
 }
 
 // Dedicated hosts never fall through to the generic Videos API.
-export function compatibleVideoProtocol(providerId: string, baseUrl: string, model: string) {
+export function compatibleVideoProtocol(providerId: string, baseUrl: string, model: string, declared?: CompatibleProtocol) {
+  if (isBailianBaseUrl(baseUrl)) return isBailianVideoModelName(model) ? 'bailian-video' : 'unsupported';
+  const direct = isSyncHost(baseUrl);
+  if (direct || declared === 'sync-lipsync') {
+    if (!syncEndpoint(baseUrl) || isArkProvider(providerId, baseUrl) || isAgnesEndpoint(baseUrl) ||
+        URL.parse(baseUrl)?.hostname === 'api.dev.runwayml.com') return 'unsupported';
+    if (direct && !['sync-3', 'lipsync-2', 'lipsync-2-pro', 'lipsync-1.9.0-beta'].includes(model)) return 'unsupported';
+    return 'sync-lipsync';
+  }
   if (!baseUrl.trim()) return 'unsupported';
-  // Bailian serves only its documented video models through the native DashScope
-  // adapter; other compatible-video senders must not treat this host as generic.
-  if (isBailianBaseUrl(baseUrl)) return isBailianVideoModelName(model) ? 'openai-videos' : 'unsupported';
+  const upscale = videoUpscaleProtocol(model);
+  if (upscale) return !isArkProvider(providerId, baseUrl) && !isAgnesEndpoint(baseUrl) && videoUpscaleBase(baseUrl, upscale)
+    ? upscale : 'unsupported';
+  const url = URL.parse(baseUrl);
+  const runway = url?.hostname === 'api.dev.runwayml.com';
+  const router = url?.hostname === 'openrouter.ai';
+  const native = runway && model === 'seedance2' ? 'runway-reference'
+    : router && model === 'bytedance/seedance-2.0' ? 'openrouter-reference' : undefined;
+  if (native || referenceProtocol(declared)) {
+    const protocol = native ?? declared;
+    if (!referenceProtocol(protocol) || (declared && declared !== protocol) ||
+        isArkProvider(providerId, baseUrl) || isAgnesEndpoint(baseUrl) ||
+        model !== (protocol === 'runway-reference' ? 'seedance2' : 'bytedance/seedance-2.0')) return 'unsupported';
+    const base = referenceBase(baseUrl, protocol);
+    if (!base || (runway && (!native || !isRunwayEndpoint(base))) ||
+        (router && (!native || base !== 'https://openrouter.ai/api/v1'))) return 'unsupported';
+    return protocol;
+  }
+  if (model === 'seedance2' || model === 'bytedance/seedance-2.0') return 'unsupported';
+  if (runway) {
+    return isRunwayEndpoint(baseUrl) && !isArkProvider(providerId, baseUrl) &&
+      (model === 'veo3.1' || model === 'veo3.1_fast') ? 'runway-video' : 'unsupported';
+  }
   if (isArkProvider(providerId, baseUrl)) {
     return isArkVideoModel(providerId, baseUrl, model) && !isAgnesEndpoint(baseUrl) ? 'ark-video' : 'unsupported';
   }
@@ -81,7 +127,7 @@ export function compatibleVideoProtocol(providerId: string, baseUrl: string, mod
 }
 
 export function isArkMediaModel(type: string, model: string): boolean {
-  return (type === 'video' && /^doubao-seedance-/i.test(model)) ||
+  return (type === 'video' && /^(?:doubao|dreamina)-seedance-/i.test(model)) ||
     (type === 'image' && /^doubao-seedream-/i.test(model));
 }
 

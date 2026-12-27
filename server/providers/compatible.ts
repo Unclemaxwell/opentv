@@ -1,7 +1,10 @@
+import { runwayUrl } from '../../shared/runway.ts';
+import { readBoundedResponse } from '../projects/prism-templates.ts';
+import { isSyncHost, syncModelRows, syncModels } from './sync-catalog.ts';
 import { readSpeechResponse, validateSpeechInput } from './compatible-speech.ts';
 import { speechVoiceState } from '../../shared/speech-voices.ts';
-import { isSubmissionRejected, submitVideoOnce, type VideoSubmissions } from './video-submission.ts';
-import { currentGeneration } from '../generation-tracking.ts';
+import { acceptedVideo, type VideoLookup, isSubmissionRejected, submitVideoOnce, type VideoSubmissions } from './video-submission.ts';
+import { currentGeneration, generationStep } from '../generation-tracking.ts';
 import { dispatcher, initializeCompatibleProxy, proxyOptions } from './compatible-proxy.ts';
 export { configureCompatibleProxy } from './compatible-proxy.ts';
 import type { CatalogQuery } from './catalog-query.ts';
@@ -11,22 +14,25 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { appendTextPath } from './text-url.ts';
 import { resolveMediaBinaries, validateMp4Buffer } from '../media/ffmpeg.ts';
 import { validateProviderMediaInput } from '../media/validate-media.ts';
-import { editBody, editInputs, editResults } from './compatible-image.ts';
 import { readErrorBody } from './error-body.ts';
-import { arkVideoModes, isArkProvider } from '../../shared/compatible-provider.ts';
-import { compatibleCatalog, readCompatibleCatalog } from '../../shared/compatible-capabilities.ts';
+import { compatibleApiBase } from '../../shared/video-references.ts';
+import { arkVideoModes, isArkProvider, isRunwayEndpoint } from '../../shared/compatible-provider.ts';
+import { readCompatibleCatalog } from '../../shared/compatible-capabilities.ts';
+import { customGptSize } from '../../shared/image-ratios.ts';
+import { sendSizedImage } from './compatible-image-size.ts';
 import { compatibleImageSpec } from '../../shared/ark-image.ts';
-import { BAILIAN_VIDEO_SPECS, bailianVideoDescriptor, bailianVideoSpec, isBailianBaseUrl } from '../../shared/bailian.ts';
+import { bailianVideoCatalog, isBailianBaseUrl } from '../../shared/bailian.ts';
 import type { ModelDescriptor, ProviderTestResult } from '../../shared/types.ts';
 import { buildProviderConnectionFailure } from '../../shared/provider-errors.ts';
-import { normalizeVideoMode } from '../../shared/node-validation.ts';
+import { NodeValidationError, normalizeVideoMode } from '../../shared/node-validation.ts';
 import type { AtlasTextResponse, ChatMessage, ChatToolCall, ChatToolDefinition } from './atlascloud.ts';
-import { downloadMediaOutput, toAtlasMediaInput } from './atlascloud.ts';
+import { toAtlasMediaInput } from './atlascloud.ts';
+import { sendCompatibleMusic } from './compatible-music.ts';
 import { sendCompatibleSfx } from './compatible-sfx.ts';
 import type { AudioGenerationRequest, ImageGenerationRequest, VideoGenerationRequest } from './store.ts';
 
 function cleanBaseUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  const trimmed = compatibleApiBase(baseUrl).trim().replace(/\/+$/, '');
   if (!trimmed) throw new Error('OpenAI-compatible baseUrl is required');
   return trimmed;
 }
@@ -43,28 +49,29 @@ export function compatHeaders(apiKey?: string, extra: Record<string, string> = {
 }
 
 export async function compatibleFetch(url: string | URL, init: RequestInit): Promise<Response> {
-  if (!proxyOptions) return fetch(url, init);
+  if (!proxyOptions || 'dispatcher' in init) return fetch(url, init);
   if (!dispatcher) initializeCompatibleProxy((await import('undici')).default);
   const options = dispatcher ? { ...init, dispatcher } : init;
   return fetch(url, options);
 }
 
 function requestCompatibleApi(
-  opts: { baseUrl: string; apiKey?: string; signal?: AbortSignal },
+  opts: { baseUrl: string; apiKey?: string; signal: AbortSignal },
   endpoint: string,
   body?: Record<string, unknown>,
 ): Promise<Response> {
-  const timeout = AbortSignal.timeout(endpoint === '/models' ? 10_000 : 60_000);
   return compatibleFetch(`${cleanBaseUrl(opts.baseUrl)}${endpoint}`, {
     method: body ? 'POST' : 'GET',
     headers: compatHeaders(opts.apiKey, body ? { 'Content-Type': 'application/json' } : { Accept: 'application/json' }),
     body: body ? JSON.stringify(body) : undefined,
-    redirect: endpoint === '/models' ? 'follow' : 'error',
-    signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+    redirect: endpoint === '/models' && !opts.apiKey ? 'follow' : 'error',
+    signal: opts.signal,
   });
 }
 
 type CatalogRequest = {
+  videoCatalog?: boolean;
+  customModels?: ModelDescriptor[];
   providerId?: string;
   baseUrl: string;
   apiKey?: string;
@@ -73,17 +80,16 @@ type CatalogRequest = {
   forceRefresh?: boolean;
   preview?: boolean;
 };
-
 const retryDelays = [5000, 10_000, 20_000, 40_000, 80_000];
 
-type CatalogResponse = { status: number; ok: boolean; data?: Array<{ id?: string }> };
-type CatalogFlight = { waiters: number; request: Promise<CatalogResponse>; controller: AbortController; previewOnly: boolean; manual: boolean };
+type CatalogResponse = { data?: Array<{ id?: string }> };
+type CatalogFlight = { waiters: number; request: Promise<CatalogResponse>; controller: AbortController; previewOnly: boolean; wantErrorCode: boolean; manual: boolean };
 const pending = new Map<string, CatalogFlight>();
 const failures = new Map<string, { count: number; retryAt: number }>();
 
 function catalogKey(opts: CatalogRequest) {
   const hash = createHash('sha256').update(JSON.stringify([cleanBaseUrl(opts.baseUrl), opts.apiKey])).digest('hex');
-  return (opts.providerId ?? '') + ':' + hash;
+  return (opts.providerId ?? '') + (opts.videoCatalog ? ':video-' : ':') + hash;
 }
 
 function readCatalog(key: string, opts: CatalogRequest): CatalogFlight | undefined {
@@ -97,6 +103,7 @@ function readCatalog(key: string, opts: CatalogRequest): CatalogFlight | undefin
   }
   if (active) {
     active.previewOnly &&= !!opts.preview;
+    active.wantErrorCode ||= !!opts.preview;
     active.manual ||= manual;
     return active;
   }
@@ -104,25 +111,52 @@ function readCatalog(key: string, opts: CatalogRequest): CatalogFlight | undefin
   // the request for another caller or count as a provider outage.
   let success = false;
   const controller = new AbortController();
-  const request = requestCompatibleApi({ ...opts, signal: controller.signal }, '/models').then(async res => {
-    const json = res.ok ? await res.json().catch(() => null) : null;
-    const data = Array.isArray(json?.data) ? json.data : undefined;
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+  const url = URL.parse(opts.baseUrl);
+  if ((url?.hostname === 'api.dev.runwayml.com' || url?.hostname === 'openrouter.ai') &&
+      (url.protocol !== 'https:' || url.username || url.password || /[?#]/.test(url.href))) {
+    throw new Error('Invalid compatible catalog endpoint.');
+  }
+  const direct = isSyncHost(opts.baseUrl);
+  const request = (direct ? syncModels(opts, signal, compatibleFetch) :
+    requestCompatibleApi({ ...opts, signal }, opts.videoCatalog ? '/videos/models' : '/models')).then(async res => {
+    if (!res.ok) {
+      if ((res.status === 401 || res.status === 403) && isBailianBaseUrl(opts.baseUrl) && pending.get(key) === flight) {
+        bailianAuthRejections.set(key, res.status);
+      }
+      if (opts.videoCatalog || !flight.wantErrorCode) void res.body?.cancel().catch(() => {});
+      else {
+        const body = await readErrorBody(res) as { error?: { code?: unknown } } | undefined;
+        const code = body?.error?.code;
+        if (code === 'model_not_found' || code === 'insufficient_quota' || code === 'insufficient_balance' ||
+            code === 'rate_limit_exceeded' || code === 'content_policy_violation') {
+          throw new Error(code);
+        }
+      }
+      throw new Error(`Catalog HTTP ${res.status}`);
+    }
+    const json = opts.videoCatalog
+      ? JSON.parse((await readBoundedResponse(res, 4 * 1024 * 1024)).toString())
+      : await res.json().catch(() => null);
+    const data = direct && Array.isArray(json) ? syncModelRows(json) : Array.isArray(json?.data) ? json.data : undefined;
     controller.signal.throwIfAborted();
     success = !!data;
-    return { status: res.status, ok: res.ok, data };
+    return { data };
   }).finally(() => {
     // A configuration save may already have replaced this request.
     if (pending.get(key) !== flight) return;
     pending.delete(key);
-    if (success) failures.delete(key);
-    else if (!flight.previewOnly) {
+    if (success) {
+      failures.delete(key);
+      bailianAuthRejections.delete(key);
+    } else if (!flight.previewOnly) {
       // A later successful probe clears backoff without supplying a cached list.
       compatibleModelsCache.delete(key);
       const count = flight.manual ? 1 : (failure?.count ?? 0) + 1;
       failures.set(key, { count, retryAt: Date.now() + (retryDelays[count - 1] ?? Infinity) });
     }
   });
-  const flight: CatalogFlight = { waiters: 0, request, controller, previewOnly: !!opts.preview, manual };
+  const flight: CatalogFlight = { waiters: 0, request, controller, previewOnly: !!opts.preview, wantErrorCode: !!opts.preview, manual };
   pending.set(key, flight);
   return flight;
 }
@@ -132,7 +166,7 @@ async function catalogResponse(opts: CatalogRequest): Promise<CatalogResponse> {
   signal?.throwIfAborted();
   const key = catalogKey(opts);
   const flight = readCatalog(key, opts);
-  if (!flight) return { status: 0, ok: false };
+  if (!flight) return {};
   flight.waiters++;
   if (!signal) return flight.request;
   const cancelled = Promise.withResolvers<never>();
@@ -154,19 +188,18 @@ async function catalogResponse(opts: CatalogRequest): Promise<CatalogResponse> {
 export async function testCompatibleConnection(opts: CatalogRequest): Promise<ProviderTestResult> {
   const startedAt = Date.now();
   try {
-    const res = await catalogResponse({ ...opts, preview: true });
-    if (!res.ok) {
-      return {
-        ok: false,
-        message: `Endpoint returned HTTP ${res.status}`,
-        latencyMs: Date.now() - startedAt,
-      };
+    opts = { ...opts, baseUrl: compatibleApiBase(opts.baseUrl) };
+    if (isRunwayEndpoint(opts.baseUrl)) {
+      await (await import('./runway.ts')).testRunway(runwayUrl, opts.apiKey);
+      return { ok: true, message: 'Connected to Runway', latencyMs: Date.now() - startedAt };
     }
-    const count = res.data?.length;
+    const res = await catalogResponse({ ...opts, preview: true });
+    if (!res.data) return { ok: false, message: 'Invalid model catalog.', latencyMs: Date.now() - startedAt };
+    const count = res.data.length;
     return {
       ok: true,
-      message: count !== undefined ? `Connected (${count} models listed)` : 'Connected to OpenAI-compatible endpoint',
-      ...(count !== undefined ? { modelCount: count } : {}),
+      message: `Connected (${count} models listed)`,
+      modelCount: count,
       latencyMs: Date.now() - startedAt,
     };
   } catch (error) {
@@ -181,10 +214,6 @@ export async function testCompatibleConnection(opts: CatalogRequest): Promise<Pr
 
 const COMPATIBLE_MODELS_TTL_MS = 60_000;
 const compatibleModelsCache = new Map<string, { fetchedAt: number; rows: ReturnType<typeof readCompatibleCatalog> }>();
-// A rejected Bailian credential (HTTP 401/403) is remembered per credential-bound
-// catalog key so a backoff lookup, which performs no GET, cannot advertise the
-// documented video models as available again. A successful retry or a changed
-// key clears it. resetCompatibleFailures() drops it when the provider is saved.
 const bailianAuthRejections = new Map<string, number>();
 
 export function resetCompatibleFailures(providerId: string): void {
@@ -199,6 +228,16 @@ export function resetCompatibleFailures(providerId: string): void {
 }
 
 export function clearCompatibleModelsCache(providerId?: string): void {
+  const video = (key: string) => {
+    const split = key.lastIndexOf(':');
+    return key.startsWith(':video-', split) && (!providerId || key.slice(0, split) === providerId);
+  };
+  for (const key of failures.keys()) if (video(key)) failures.delete(key);
+  for (const [key, flight] of pending) {
+    if (!video(key)) continue;
+    pending.delete(key);
+    flight.controller.abort();
+  }
   if (!providerId) {
     compatibleModelsCache.clear();
     return;
@@ -208,85 +247,57 @@ export function clearCompatibleModelsCache(providerId?: string): void {
   }
 }
 
-// Token Plan serves text through /compatible-mode/v1 but video through native
-// DashScope endpoints, and /models may echo video IDs without modality metadata.
-// Expose the documented Bailian video models as video descriptors regardless of
-// how the compatible catalog classified them, then mask them after an auth rejection.
-function bailianVideoCatalog(
-  models: ModelDescriptor[],
-  providerId: string,
-  authRejectedStatus?: number,
-): ModelDescriptor[] {
-  const merged = new Map<string, ModelDescriptor>();
-  for (const model of models) {
-    const spec = bailianVideoSpec(model.id);
-    merged.set(model.id, spec ? bailianVideoDescriptor(spec, providerId) : model);
-  }
-  for (const spec of BAILIAN_VIDEO_SPECS) {
-    if (!merged.has(spec.id)) merged.set(spec.id, bailianVideoDescriptor(spec, providerId));
-  }
-  const list = [...merged.values()];
-  if (authRejectedStatus) {
-    const reason = `Provider rejected the API key (HTTP ${authRejectedStatus}).`;
-    for (const model of list) {
-      if (model.modality !== 'video') continue;
-      model.available = false;
-      model.disabledReason = reason;
-      model.unavailableReason = reason;
-    }
-  }
-  return list;
-}
-
 export async function listCompatibleModels(opts: CatalogRequest & {
   providerId: string;
-  customModels?: ModelDescriptor[];
+  defaultVideoModel?: string;
   onCatalogFailure?: (error?: unknown, retryAt?: () => number) => void;
 }): Promise<ModelDescriptor[]> {
-  const bailian = isBailianBaseUrl(opts.baseUrl);
-  function resolve(rows: ReturnType<typeof readCompatibleCatalog>, authRejectedStatus?: number) {
-    let models = compatibleCatalog(opts, rows);
-    if (!opts.apiKey?.trim()) {
-      for (const model of models) {
-        if (model.available === false) continue;
-        const video = model.modality === 'video';
-        if (!video && model.compatible?.protocol !== 'elevenlabs-sfx') continue;
-        model.available = false;
-        model.disabledReason = model.unavailableReason = video ? 'Compatible videos require an API key.' : 'Sound effects require an API key.';
-      }
-    }
-    if (bailian) models = bailianVideoCatalog(models, opts.providerId, authRejectedStatus);
-    return models;
+  opts = { ...opts, baseUrl: compatibleApiBase(opts.baseUrl) };
+  // Runway has no OpenAI model discovery. Its manual catalog is complete.
+  if (isRunwayEndpoint(opts.baseUrl)) {
+    opts.signal?.throwIfAborted();
+    const { resolveModels } = await import('./video-upscale-catalog.ts');
+    opts.signal?.throwIfAborted();
+    return resolveModels(opts, new Map());
   }
+  // Register the shared request synchronously so probes, invalidation and cancellation see it.
+  const rows = await cachedCatalog(opts, readCompatibleCatalog, opts.onCatalogFailure);
+  const { discoverVideoModels, readVideoCatalog, resolveModels } = await import('./video-upscale-catalog.ts');
+  const models = resolveModels(opts, await discoverVideoModels(opts, rows, baseUrl =>
+    cachedCatalog({ ...opts, baseUrl, videoCatalog: true }, readVideoCatalog)));
+  return bailianVideoCatalog(models, opts, bailianAuthRejections.get(catalogKey(opts)));
+}
+
+async function cachedCatalog(opts: CatalogRequest,
+  parse: (data: NonNullable<CatalogResponse['data']>) => ReturnType<typeof readCompatibleCatalog>,
+  onFailure?: (error?: unknown, retryAt?: () => number) => void) {
   const key = catalogKey(opts);
   // A probe can restore discovery before an aggregate cache entry expires.
   const retryAt = () => failures.get(key)?.retryAt ?? 0;
   const now = Date.now();
-  const useCache = !opts.preview && !opts.forceRefresh && !opts.signal;
+  if (opts.videoCatalog) opts.signal?.throwIfAborted();
+  const useCache = !opts.preview && !opts.forceRefresh && (opts.videoCatalog || !opts.signal);
   // Cache only provider metadata. Each caller applies its own current declarations,
   // including callers sharing a single in-flight request.
   const cached = compatibleModelsCache.get(key);
   if (useCache && cached && !failures.has(key) && now - cached.fetchedAt < COMPATIBLE_MODELS_TTL_MS) {
-    return resolve(cached.rows, bailianAuthRejections.get(key));
+    return cached.rows;
   }
+  let data: CatalogResponse['data'];
   try {
-    const catalog = await catalogResponse(opts);
-    if (catalog.status === 401 || catalog.status === 403) {
-      if (bailian) bailianAuthRejections.set(key, catalog.status);
-    } else if (catalog.data) {
-      bailianAuthRejections.delete(key);
-    }
-    if (!catalog.data) {
-      opts.onCatalogFailure?.(undefined, retryAt);
-      return resolve(new Map(), bailianAuthRejections.get(key));
-    }
-    const rows = readCompatibleCatalog(catalog.data);
-    if (!opts.preview) compatibleModelsCache.set(key, { fetchedAt: Date.now(), rows });
-    return resolve(rows, bailianAuthRejections.get(key));
+    ({ data } = await catalogResponse(opts));
   } catch (error) {
-    opts.onCatalogFailure?.(error, retryAt);
-    return resolve(new Map(), bailianAuthRejections.get(key));
+    if (opts.videoCatalog) opts.signal?.throwIfAborted();
+    onFailure?.(error, retryAt);
+    return new Map();
   }
+  if (!data) {
+    onFailure?.(undefined, retryAt);
+    return new Map();
+  }
+  const rows = parse(data);
+  if (!opts.preview) compatibleModelsCache.set(key, { fetchedAt: Date.now(), rows });
+  return rows;
 }
 
 export interface CompatibleTextOptions {
@@ -389,8 +400,8 @@ export async function generateCompatibleText(opts: CompatibleTextOptions, reques
   currentGeneration()?.textResponse(response.status);
   if (!response.ok) {
     if (opts.httpError) throw opts.httpError(response.status, await readErrorBody(response));
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Compatible chat failed (HTTP ${response.status}): ${errText.slice(0, 400)}`);
+    const detail = compatibleErrorDetail(await readErrorBody(response, { allowText: true }), opts.apiKey);
+    throw new Error(`Compatible chat failed (HTTP ${response.status}): ${detail}`);
   }
 
   if (!useStream) {
@@ -515,21 +526,35 @@ export async function arkImageInput(input: string | Buffer, validateOnly = false
   return validateOnly ? source.format : toAtlasMediaInput(source.bytes, `image/${source.format}`);
 }
 
-export async function readCompatibleImage(input: string | Buffer, validateOnly = false) {
+const unreadableImage = 'Cannot read source image. 请检查原图文件。';
+
+export async function readCompatibleImage(input: string | Buffer, validateOnly = false, videoEdit = false) {
+  if (!videoEdit) return imageSource(input, validateOnly, Error);
+  try {
+    return await imageSource(input, validateOnly, NodeValidationError);
+  } catch (error) {
+    if (error instanceof NodeValidationError) throw error;
+    throw new NodeValidationError(unreadableImage);
+  }
+}
+
+async function imageSource(input: string | Buffer, validateOnly: boolean, InputError: new (message: string) => Error) {
   let bytes: Buffer;
+  let fileSize: number | undefined;
   if (typeof input === 'string') {
     const value = input.trim();
     if (/^https?:\/\//i.test(value) && URL.canParse(value)) return value;
     if (/^data:/i.test(value)) {
       if (!/^data:image\/(?:png|jpeg|webp|gif|bmp|tiff|heic|heif);base64,[a-z0-9+/]+=*$/i.test(value)) {
-        throw new Error('Invalid source image data URL.');
+        throw new InputError('Invalid source image data URL.');
       }
       bytes = Buffer.from(value.slice(value.indexOf(',') + 1), 'base64');
     } else {
-      const file = await open(value, 'r').catch(() => { throw new Error('Cannot read source image. 请检查原图文件。'); });
+      const file = await open(value, 'r').catch(() => { throw new InputError(unreadableImage); });
       try {
         const info = await file.stat();
-        if (!info.isFile() || info.size > maxImageBytes) throw new Error('Invalid source image. 请选择不超过 30 MB 的图片。');
+        if (!info.isFile() || info.size > maxImageBytes) throw new InputError('Invalid source image. 请选择不超过 30 MB 的图片。');
+        if (validateOnly) fileSize = info.size;
         bytes = validateOnly ? (await file.read(Buffer.alloc(Math.min(info.size, 12)))).buffer : await file.readFile();
       } finally {
         await file.close();
@@ -543,8 +568,8 @@ export async function readCompatibleImage(input: string | Buffer, validateOnly =
     : header.startsWith('RIFF') && header.endsWith('WEBP') ? 'webp' : header.startsWith('GIF8') ? 'gif'
     : header.startsWith('BM') ? 'bmp' : /^(II\x2a\x00|MM\x00\x2a)/.test(header) ? 'tiff'
     : /ftyp(heic|heix)/.test(header) ? 'heic' : /ftyp(mif1|heif)/.test(header) ? 'heif' : undefined;
-  if (!format || bytes.length > maxImageBytes) throw new Error('Invalid or oversized source image. 请选择不超过 30 MB 的有效图片。');
-  return { bytes, format };
+  if (!format || bytes.length > maxImageBytes) throw new InputError('Invalid or oversized source image. 请选择不超过 30 MB 的有效图片。');
+  return { bytes, format, size: fileSize ?? bytes.length };
 }
 
 export async function generateCompatibleImage(opts: ImageGenerationRequest & {
@@ -552,73 +577,63 @@ export async function generateCompatibleImage(opts: ImageGenerationRequest & {
   apiKey?: string;
   model: string;
   descriptor?: ModelDescriptor;
-  size?: string;
   n?: number;
 }): Promise<Array<{ buffer: Buffer; mimeType: string }>> {
   const baseUrl = cleanBaseUrl(opts.baseUrl);
   const refs = opts.referenceImages ?? [];
-  const { size = opts.size, error, edit } = compatibleImageSpec(opts.providerId ?? '', baseUrl, opts.descriptor ?? opts.model, opts, refs.length);
-  if (error) throw new Error(error);
+  const { error, inputError, edit, ...output } = compatibleImageSpec(opts.providerId ?? '', baseUrl, opts.descriptor ?? opts.model, opts, refs.length);
+  if (error || inputError) throw new Error(error ?? inputError);
+  const optionalSize = output.size && !isArkProvider(opts.providerId ?? '', baseUrl) && !customGptSize(opts.descriptor?.id ?? opts.model);
   const prompt = refs.length && !opts.prompt.trim() ? 'Enhance details while preserving the original subject and composition.' : opts.prompt;
+  if (opts.resolvedMask && (!edit || !refs.length || !opts.resolvedMask.path)) throw new Error('A mask requires an image edit.');
   if (edit) {
     const endpoint = URL.parse(baseUrl);
     if (!endpoint || !['https:', 'http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password ||
         endpoint.search || endpoint.hash || (opts.descriptor && opts.descriptor.id !== opts.model)) {
       throw new Error('Invalid image edit endpoint or model.');
     }
+    const { editBody, editInputs, editResults } = await import('./compatible-image.ts');
     const json = edit === 'json';
-    const images = await editInputs(refs, json, opts.signal);
-    const body = editBody(images, json, { model: opts.model, prompt, size, n: opts.n });
+    const images = await generationStep('read', () => editInputs(refs, json, opts.signal, opts.resolvedMask?.path));
+    const makeBody = (size?: string) => editBody(images, json, { model: opts.model, prompt, ...output, size, n: opts.n });
+    const body = makeBody(output.size);
     opts.signal?.throwIfAborted();
     await opts.beforeDispatch?.();
     const timeout = AbortSignal.timeout(180_000);
     const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
     signal.throwIfAborted();
-    const res = await compatibleFetch(`${baseUrl}/images/edits`, {
+    const res = await sendSizedImage(body => compatibleFetch(`${baseUrl}/images/edits`, {
       method: 'POST', redirect: 'error', signal, body,
       headers: compatHeaders(opts.apiKey, json ? { 'Content-Type': 'application/json' } : {}),
-    });
+    }), body, signal, optionalSize ? makeBody : undefined);
     return editResults(res, signal, compatibleFetch);
   }
-  for (const input of refs) {
-    await validateProviderMediaInput(input, 'image', { signal: opts.signal });
-  }
-  const images = await Promise.all(refs.map(input => arkImageInput(input)));
+  const images = await generationStep('read', async () => {
+    for (const input of refs) {
+      await validateProviderMediaInput(input, 'image', { signal: opts.signal });
+    }
+    return Promise.all(refs.map(input => arkImageInput(input)));
+  });
+  const { generationResults } = await import('./compatible-image.ts');
   opts.signal?.throwIfAborted();
   await opts.beforeDispatch?.();
   opts.signal?.throwIfAborted();
-  const res = await compatibleFetch(`${baseUrl}/images/generations`, {
-    method: 'POST',
-    redirect: images.length ? 'error' : 'follow',
-    headers: compatHeaders(opts.apiKey, { 'Content-Type': 'application/json' }),
-    body: JSON.stringify({
-      model: opts.model,
-      prompt,
-      ...(images.length && { image: images.length === 1 ? images[0] : images }),
-      ...(size ? { size } : {}),
-      ...(opts.n ? { n: opts.n } : {}),
-    }),
-    signal: opts.signal ?? AbortSignal.timeout(180_000),
+  const signal = opts.signal ?? AbortSignal.timeout(180_000);
+  const makeBody = (size?: string) => JSON.stringify({
+    model: opts.model, prompt,
+    ...(images.length && { image: images.length === 1 ? images[0] : images }),
+    ...output, size, ...(opts.n ? { n: opts.n } : {}),
   });
+  const res = await sendSizedImage(body => compatibleFetch(`${baseUrl}/images/generations`, {
+    method: 'POST', body, signal,
+    redirect: images.length || opts.apiKey ? 'error' : 'follow',
+    headers: compatHeaders(opts.apiKey, { 'Content-Type': 'application/json' }),
+  }), makeBody(output.size), signal, optionalSize ? makeBody : undefined);
   if (!res.ok) {
     const body = res.headers.get('content-type')?.includes('json') ? await readErrorBody(res) : await res.text().catch(() => '');
     throw new Error(`Compatible image failed (HTTP ${res.status}): ${compatibleErrorDetail(body, opts.apiKey)}`);
   }
-  const json = (await res.json()) as { data?: Array<{ b64_json?: string; url?: string }> };
-  const items = Array.isArray(json?.data) ? json.data : [];
-  if (!items.length) throw new Error('Compatible endpoint returned no images');
-
-  const out: Array<{ buffer: Buffer; mimeType: string }> = [];
-  for (const item of items.slice(0, 4)) {
-    if (typeof item.b64_json === 'string') {
-      const buffer = Buffer.from(item.b64_json, 'base64');
-      out.push({ buffer, mimeType: buffer[0] === 0xff && buffer[1] === 0xd8 ? 'image/jpeg' : 'image/png' });
-    } else if (typeof item.url === 'string') {
-      const downloaded = await downloadMediaOutput(item.url, { signal: opts.signal });
-      out.push({ buffer: downloaded.buffer, mimeType: downloaded.mimeType });
-    }
-  }
-  return out;
+  return generationResults(res, opts.signal);
 }
 
 interface ArkTask {
@@ -628,7 +643,7 @@ interface ArkTask {
   error?: { code?: string; message?: string };
 }
 
-type ArkVideoOptions = VideoGenerationRequest & { baseUrl: string; apiKey: string; model: string };
+type ArkVideoOptions = VideoGenerationRequest & { baseUrl: string; apiKey: string; model: string; descriptor: ModelDescriptor };
 
 async function arkVideoContent(opts: ArkVideoOptions) {
   const mode = opts.mode ? normalizeVideoMode(opts.mode)
@@ -660,6 +675,22 @@ async function arkVideoContent(opts: ArkVideoOptions) {
   ];
 }
 
+async function arkTaskRequest(opts: Pick<VideoLookup, 'baseUrl' | 'signal' | 'apiKey'>, endpoint: string, body?: Record<string, unknown>, rejected?: () => void): Promise<ArkTask> {
+  const requestSignal = AbortSignal.any([opts.signal, AbortSignal.timeout(60_000)]);
+  const response = await requestCompatibleApi({ ...opts, signal: requestSignal }, endpoint, body);
+  if (isSubmissionRejected(response.status)) rejected?.();
+  const task = (response.ok ? await response.json().catch(() => {
+    requestSignal.throwIfAborted();
+    throw new Error('Ark returned invalid video task JSON.');
+  }) : await readErrorBody(response)) as ArkTask | undefined;
+  if (!response.ok || (body && task?.error)) {
+    const reason = response.ok ? '' : ` (HTTP ${response.status})`;
+    throw new Error(`Ark video ${body ? 'submission' : 'generation'} failed${reason} ${compatibleErrorDetail(task, opts.apiKey)}`);
+  }
+  if (!task) throw new Error('Ark returned an empty video task response.');
+  return task;
+}
+
 export async function generateArkVideo(opts: ArkVideoOptions, accepted: VideoSubmissions) {
   const tasks = '/contents/generations/tasks';
   const timeout = AbortSignal.timeout(20 * 60_000);
@@ -667,40 +698,43 @@ export async function generateArkVideo(opts: ArkVideoOptions, accepted: VideoSub
   signal.throwIfAborted();
   const { ffmpeg } = await resolveMediaBinaries();
   if (!ffmpeg) throw new Error('Install FFmpeg before generating Ark videos.');
-  const taskRequest = async (endpoint: string, body?: Record<string, unknown>, rejected?: () => void): Promise<ArkTask> => {
-    const response = await requestCompatibleApi({ ...opts, signal }, endpoint, body);
-    if (isSubmissionRejected(response.status)) rejected?.();
-    const task = (response.ok ? await response.json().catch(() => {
-      throw new Error('Ark returned invalid video task JSON.');
-    }) : await readErrorBody(response)) as ArkTask | undefined;
-    if (!response.ok || task?.error) {
-      const reason = response.ok ? '' : ` (HTTP ${response.status})`;
-      throw new Error(`Ark video ${body ? 'submission' : 'generation'} failed${reason} ${compatibleErrorDetail(task, opts.apiKey)}`);
-    }
-    if (!task) throw new Error('Ark returned an empty video task response.');
-    return task;
-  };
   const payload = {
     model: opts.model,
     content: await arkVideoContent(opts),
     duration: opts.duration,
     resolution: opts.resolution,
     ratio: opts.image || opts.aspectRatio === 'auto' ? 'adaptive' : opts.aspectRatio,
-    generate_audio: opts.model.includes('-1-0-') ? undefined : opts.generateAudio,
+    generate_audio: opts.descriptor.compatible?.audioControl === 'toggle' ? opts.generateAudio : undefined,
     seed: opts.extraParams?.seed,
   };
   const submit = async (rejected: () => void) => {
-    const { id } = await taskRequest(tasks, payload, rejected);
-    if (typeof id !== 'string' || !id.trim()) throw new Error('Ark did not return a video task ID.');
+    const { id } = await arkTaskRequest({ ...opts, signal }, tasks, payload, rejected);
+    if (typeof id !== 'string' || !id.trim() || id === '.' || id === '..') throw new Error('Ark did not return a video task ID.');
     return id;
   };
   signal.throwIfAborted();
   await opts.beforeDispatch?.();
   signal.throwIfAborted();
   const id = await submitVideoOnce(accepted, opts, 'ark-video', JSON.stringify(payload), submit);
+  return acceptedVideo(opts, accepted, 'ark-video', id, signal, context => lookupArkVideo(context, id, ffmpeg));
+}
+
+export async function lookupArkVideo(opts: VideoLookup, id: string, ffmpeg: string) {
+  const { signal } = opts;
   for (;;) {
-    const task = await taskRequest(`${tasks}/${encodeURIComponent(id)}`);
+    const task = await arkTaskRequest(opts, `/contents/generations/tasks/${encodeURIComponent(id)}`);
+    if (task.id !== undefined && task.id !== id) throw new Error('Mismatched Ark video task ID.');
+    if (['failed', 'expired', 'cancelled', 'canceled'].includes(task.status ?? '')) {
+      await opts.update('failed');
+      if (opts.once) return;
+      const error = new Error(task.error ? `Ark video generation failed ${compatibleErrorDetail(task, opts.apiKey)}`
+        : `Ark video task did not complete (${task.status}).`);
+      opts.onTerminalError?.(error);
+      throw error;
+    }
+    if (task.error) throw new Error(`Ark video generation failed ${compatibleErrorDetail(task, opts.apiKey)}`);
     if (task.status === 'succeeded') {
+      await opts.update('succeeded');
       const url = URL.parse(task.content?.video_url ?? '');
       if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
         throw new Error('Ark task succeeded without a valid video_url.');
@@ -709,15 +743,17 @@ export async function generateArkVideo(opts: ArkVideoOptions, accepted: VideoSub
       if (!response.ok) throw new Error(`Ark video download failed (HTTP ${response.status}).`);
       const buffer = Buffer.from(await response.arrayBuffer());
       await validateMp4Buffer(buffer, ffmpeg, signal);
-      return { predictionId: id, outputs: [{ buffer, mimeType: 'video/mp4' }] };
+      return buffer;
     }
-    if (task.status !== 'queued' && task.status !== 'running') {
-      const status = ['failed', 'expired', 'cancelled'].find(value => value === task.status);
-      throw new Error(`Ark video task did not complete (${status ?? 'unknown status'}).`);
-    }
+    if (opts.once) return;
+    if (task.status !== 'queued' && task.status !== 'running') throw new Error('Ark video task did not complete (unknown status).');
     await opts.onProgress?.(task.status);
     await delay(3000, undefined, { signal });
   }
+}
+
+export function generateCompatibleMusic(baseUrl: string, apiKey: string | undefined, model: ModelDescriptor, req: AudioGenerationRequest) {
+  return sendCompatibleMusic(compatibleFetch, cleanBaseUrl(baseUrl), apiKey, model, req);
 }
 
 export function generateCompatibleSfx(baseUrl: string, apiKey: string | undefined, model: ModelDescriptor, req: AudioGenerationRequest) {

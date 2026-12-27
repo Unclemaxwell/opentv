@@ -1,18 +1,26 @@
+import { VALID_MP4_BUFFER } from './fixtures/media.ts';
+import { operationFailure } from '../server/workflows/http-jobs.ts';
+import { formatUserError } from '../web/src/utils/errorDisplay.ts';
 import { localDiagnostics } from '../server/providers/local-diagnostics.ts';
 import { generateLocalVideo, testLocalVideoConnection } from '../server/providers/local-video.ts';
 import { getLocalH3LaunchStatus, startLocalH3 } from '../server/providers/h3-install.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { test, type TestContext } from 'node:test';
-import { ProviderService } from '../server/providers/store.ts';
+import { test, beforeEach, type TestContext } from 'node:test';
+import { isolateLocalWorkflows } from './helpers/local-workflows.ts';
+import { createWorkflowProviderAdapter, ProviderService } from '../server/providers/store.ts';
+import type { CanvasNode } from '../shared/types.ts';
 import { listLocalVideoModels } from '../server/providers/local-video.ts';
 import { GenerationTrace } from '../server/generation-tracking.ts';
 import { OpenTvTracker } from '../server/tracking.ts';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
+import { makeValidJpeg, makeValidPng } from './fixtures/media.ts';
+
+beforeEach(t => { if ('mock' in t) isolateLocalWorkflows(t); });
 
 async function fixture(t: TestContext, engine: string, enabled = true) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'local generation-'));
@@ -34,7 +42,8 @@ for (const engine of ['h3c', 'h3-ncnn']) {
     let dispatched = false;
     for (const model of ['local-h3-image', 'local/minimax-h3-image', 'local/h3-image']) {
       await assert.rejects(service.generateImage({ model, prompt: 'test', providerId: provider.id,
-        beforeDispatch: async () => { dispatched = true; } }), /does not support image/);
+        beforeDispatch: async () => { dispatched = true; } }),
+        { message: "This endpoint doesn't support images. Switch to an engine that does." });
     }
     assert.equal(dispatched, false);
   });
@@ -60,9 +69,55 @@ test('local aliases never reach a cloud catalog, even with a stale hint', async 
   assert.equal(requests, 0);
 });
 
+test('workflow preflight checks the resolved reference channel without limiting Tela or first/last frames', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected request'); });
+  for (const engine of ['comfyui', 'freevideo', 'sglang', 'tela']) {
+    const { service, provider } = await fixture(t, engine);
+    const { validateMediaBindings } = createWorkflowProviderAdapter(service);
+    const check = (mode: string, referenceImages: string[]) => {
+      const model = mode === 'first-last-frame' ? 'local/minimax-h3-fl2va' : 'local/minimax-h3-ref2va';
+      const node: CanvasNode = { id: 'shot', type: 'video', position: { x: 0, y: 0 },
+        data: { label: 'Shot', nodeType: 'video', status: 'idle', model, mode, providerId: provider.id } };
+      return validateMediaBindings([node], undefined, new Map([[node.id, { mode, videoInputs: { referenceImages } }]]), true);
+    };
+    await check('first-last-frame', ['a.png', 'b.png']);
+    await check('reference-to-video', ['a.png']);
+    const two = check('reference-to-video', ['a.png', 'b.png']);
+    if (engine === 'tela') await two;
+    else await assert.rejects(two, { code: 'video_ref_single_image' });
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('single-image video channels reject extra references as input errors before dispatch', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected request'); });
+  const dispatch = t.mock.fn(async () => {});
+  for (const engine of ['comfyui', 'freevideo', 'sglang']) {
+    const { service, provider } = await fixture(t, engine);
+    await assert.rejects(service.generateVideo({
+      providerId: provider.id, model: 'local/minimax-h3-ref2va', mode: 'reference-to-video', prompt: 'test',
+      referenceImages: [makeValidPng(), makeValidPng(0, 0, 255)], beforeDispatch: dispatch,
+    }), error => {
+      assert.ok(error instanceof Error);
+      assert.deepEqual(operationFailure(error), { status: 400, code: 'node_validation_error', reason: 'video_ref_single_image' });
+      assert.equal(localDiagnostics(undefined, error, true).local_failure_source, 'input');
+      const en = formatUserError(error, 'en-US', { context: 'toast' });
+      assert.match(en, /one reference image/);
+      const zh = formatUserError(error, 'zh-CN');
+      assert.match(zh, /一张参考图/);
+      assert.equal(formatUserError(zh, 'en-US'), en);
+      assert.match(formatUserError(error, 'ja-JP'), /参照画像/);
+      assert.match(formatUserError(error, 'ko-KR'), /참조 이미지/);
+      return true;
+    });
+  }
+  assert.equal(dispatch.mock.callCount(), 0);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('concurrent local image and video failures retain actual HTTP status and engine', async t => {
   t.mock.method(globalThis, 'fetch', async (url: string) =>
-    new Response('Not Found synthetic-private', { status: url.endsWith('/prompt') ? 400 : 404 }));
+    url.includes('/object_info') ? Response.json({ MiniMaxH3ImageGenerate: {} }) : new Response('Not Found synthetic-private', { status: url.endsWith('/prompt') ? 400 : 404 }));
   await Promise.all(['comfyui', 'sglang'].map(async engine => {
     const { service } = await fixture(t, engine);
     const image = engine === 'comfyui';
@@ -81,8 +136,9 @@ test('concurrent local image and video failures retain actual HTTP status and en
     });
     assert.equal(props.http_status, image ? 400 : 404);
     assert.equal(props.local_engine, engine);
-    assert.equal(props.local_failure_source, image ? 'backend_response' : 'backend_route');
-    assert.equal(props.error_category, 'not_found');
+    assert.equal(props.local_failure_source, image ? 'invalid_request' : 'endpoint_unsupported');
+    assert.equal(props.local_missing_resource, image ? undefined : 'endpoint');
+    assert.equal(props.error_category, 'validation');
     assert.ok(!JSON.stringify(props).includes('synthetic-private'));
   }));
 });
@@ -98,6 +154,236 @@ test('non-media local models cannot be dispatched to a configured media provider
   }
   assert.deepEqual(requests, []);
 });
+
+for (const engine of ['sglang', 'tela']) {
+  test(engine + ' uses the encoded frame format for remote and inline image data URLs', async t => {
+    const { service, provider } = await fixture(t, engine);
+    const first = makeValidJpeg(), last = makeValidPng();
+    let payload: Record<string, unknown> = {};
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const route = new URL(url).pathname;
+      if (route === '/v1/models') return Response.json({ data: [] });
+      if (route === '/frame') return new Response(new Uint8Array(first), { headers: { 'Content-Type': 'application/octet-stream' } });
+      assert.equal(route, '/v1/videos');
+      payload = JSON.parse(String(init.body));
+      return Response.json({ data: [{ b64_json: VALID_MP4_BUFFER.toString('base64') }] });
+    });
+    await service.generateVideo({ providerId: provider.id, model: 'local-h3', prompt: 'shot', mode: 'first-last-frame',
+      image: provider.baseUrl + '/frame', lastImage: 'data:image/jpeg;base64,' + last.toString('base64') });
+    assert.equal(payload[engine === 'tela' ? 'first_frame' : 'input_reference'], 'data:image/jpeg;base64,' + first.toString('base64'));
+    assert.equal(payload.last_frame, 'data:image/png;base64,' + last.toString('base64'));
+  });
+}
+
+test('Tela preserves the canvas reference order when only Ref2VA is available', async t => {
+  const { service, provider } = await fixture(t, 'tela');
+  const checkpoint = 'minimax_h3_ref2va_pruned_int8_convrot.safetensors';
+  const first = makeValidPng(255, 0, 0), last = makeValidPng(0, 0, 255);
+  const uri = (image: Buffer) => 'data:image/png;base64,' + image.toString('base64');
+  let payload: Record<string, unknown> = {};
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (new URL(url).pathname === '/v1/models') return Response.json({ data: [{ id: checkpoint }] });
+    assert.equal(new URL(url).pathname, '/v1/videos');
+    payload = JSON.parse(String(init.body));
+    return Response.json({ data: [{ b64_json: VALID_MP4_BUFFER.toString('base64') }] });
+  });
+  await service.generateVideo({ providerId: provider.id, model: 'local-h3', prompt: 'test',
+    mode: 'first-last-frame', image: first, lastImage: last, referenceImages: [first, last] });
+  assert.equal(payload.model, checkpoint);
+  assert.equal(payload.input_reference, undefined);
+  assert.equal(payload.first_frame, undefined);
+  assert.equal(payload.last_frame, uri(last));
+  assert.deepEqual(payload.refs, [uri(first), uri(last)]);
+  await service.generateVideo({ providerId: provider.id, model: 'local-h3-ref', prompt: 'test',
+    mode: 'image-to-video', image: first, referenceImages: [last, first] });
+  assert.equal(payload.input_reference, undefined);
+  assert.deepEqual(payload.refs, [uri(last), uri(first)]);
+});
+
+for (const engine of ['comfyui', 'freevideo', 'tela']) {
+  test(engine + ' keeps FL2VA frame roles separate and reuses Ref2VA images', async t => {
+    const { service, provider } = await fixture(t, engine);
+    const first = makeValidPng(255, 0, 0), last = makeValidPng(0, 0, 255), ref = makeValidPng(0, 255, 0);
+    const uri = (image: Buffer) => 'data:image/png;base64,' + image.toString('base64');
+    const nodes = engine === 'comfyui' ? { MiniMaxH3Loader: {}, MiniMaxH3Sampler: {} } : { FreeVideoGenerate: {} };
+    let payload: Record<string, unknown> = {};
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const route = new URL(url).pathname;
+      if (route === '/v1/models') return Response.json({ data: [] });
+      if (route === '/object_info') return Response.json({ ...nodes, LoadImage: {}, VHS_VideoCombine: {} });
+      if (route === '/upload/image') {
+        const file = (init.body as FormData).get('image') as File;
+        const bytes = Buffer.from(await file.arrayBuffer());
+        return Response.json({ name: bytes.equals(first) ? 'first.png' : bytes.equals(last) ? 'last.png' : 'ref.png' });
+      }
+      if (route === '/v1/videos' || route === '/prompt') {
+        payload = JSON.parse(String(init.body));
+        return Response.json(route === '/prompt' ? { prompt_id: 'job' } : { data: [{ b64_json: VALID_MP4_BUFFER.toString('base64') }] });
+      }
+      if (route === '/history/job') return Response.json({ job: { outputs: { 7: { videos: [{ filename: 'clip.mp4' }] } } } });
+      if (route === '/view') return new Response(new Uint8Array(VALID_MP4_BUFFER));
+      assert.fail(route);
+    });
+    function graphInputs() {
+      const graph = payload.prompt as Record<string, { class_type: string; inputs: Record<string, unknown> }>;
+      const sampler = Object.values(graph).find(n => n.class_type === 'MiniMaxH3Sampler' || n.class_type === 'FreeVideoGenerate');
+      assert.ok(sampler);
+      const image = (link: unknown) => Array.isArray(link) ? graph[link[0]].inputs.image : undefined;
+      return {
+        first: image(sampler.inputs.first_frame), last: image(sampler.inputs.last_frame),
+        reference: image(sampler.inputs.reference_image),
+        loaders: Object.values(graph).filter(n => n.class_type === 'LoadImage').length,
+      };
+    }
+    for (const lastImage of [undefined, last]) {
+      const referenceImages = lastImage ? [first, lastImage] : [first];
+      await service.generateVideo({ providerId: provider.id, model: 'local-h3', prompt: 'test',
+        mode: lastImage ? 'first-last-frame' : 'image-to-video', image: first, lastImage, referenceImages });
+      if (engine === 'tela') {
+        assert.equal(payload.first_frame, uri(first));
+        assert.equal(payload.input_reference, undefined);
+        assert.equal(payload.last_frame, lastImage && uri(lastImage));
+        assert.equal(payload.refs, undefined);
+      } else {
+        assert.deepEqual(graphInputs(), {
+          first: 'first.png', last: lastImage && 'last.png', reference: undefined, loaders: referenceImages.length,
+        });
+      }
+    }
+    // Direct callers can pass a short alias without ProviderService canonicalizing it.
+    await generateLocalVideo({ baseUrl: provider.baseUrl, notes: provider.notes, model: 'local-h3',
+      prompt: 'test', image: first, referenceImages: [first, ref] });
+    if (engine === 'tela') {
+      assert.equal(payload.first_frame, uri(first));
+      assert.equal(payload.input_reference, undefined);
+      assert.deepEqual(payload.refs, [uri(ref)]);
+    } else assert.deepEqual(graphInputs(), { first: 'first.png', last: undefined, reference: 'ref.png', loaders: 2 });
+    await service.generateVideo({ providerId: provider.id, model: 'local-h3-ref', prompt: 'test',
+      mode: 'reference-to-video', referenceImages: [ref] });
+    if (engine === 'tela') assert.deepEqual(payload.refs, [uri(ref)]);
+    else assert.deepEqual(graphInputs(), { first: undefined, last: undefined, reference: 'ref.png', loaders: 1 });
+    await service.generateVideo({ providerId: provider.id, model: 'local-h3-ref', prompt: 'test',
+      mode: 'image-to-video', image: first, referenceImages: [first] });
+    if (engine === 'tela') {
+      assert.equal(payload.input_reference, undefined);
+      assert.equal(payload.first_frame, undefined);
+      assert.deepEqual(payload.refs, [uri(first)]);
+    } else {
+      assert.deepEqual(graphInputs(), { first: 'first.png', last: undefined, reference: 'first.png', loaders: 1 });
+    }
+  });
+}
+
+for (const engine of ['sglang', 'tela'] as const) {
+  test(engine + ' rejects failed video jobs before downloading, saving or cleaning up partial results', async t => {
+    const { service, provider } = await fixture(t, engine);
+    const saveToPath = path.join(path.dirname(service.configPath), 'existing.mp4');
+    await writeFile(saveToPath, 'original');
+    const requests: string[] = [];
+    const inline = [{ b64_json: VALID_MP4_BUFFER.toString('base64') }];
+    const jobs = [
+      { id: 'job', status: 'failed', video_url: '/partial.mp4' },
+      { status: 'error', data: inline },
+      { id: 'job', status: 'Cancelled', data: inline },
+      { id: 'job', status: 'expired', url: '/partial.mp4' },
+    ];
+    for (const job of jobs) {
+      const request = t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+        if (url.endsWith('/v1/models')) return Response.json({ data: [] });
+        requests.push((init.method ?? 'GET') + ' ' + new URL(url).pathname);
+        if (init.method === 'POST') return Response.json({ ...job, error: 'private-detail' });
+        return new Response(new Uint8Array(VALID_MP4_BUFFER));
+      });
+      await assert.rejects(service.generateVideo({ model: 'local-h3', providerId: provider.id, prompt: 'test', saveToPath }), error => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /video job (failed|cancelled|expired)/, job.status);
+        assert.doesNotMatch(error.message, /private-detail/);
+        assert.equal(localDiagnostics(engine, error, true).local_failure_source, 'backend_response');
+        return true;
+      });
+      request.mock.restore();
+      assert.deepEqual(requests.splice(0), ['POST /v1/videos']);
+      assert.equal(await readFile(saveToPath, 'utf8'), 'original');
+    }
+  });
+
+  test(engine + ' shows the video job outcome instead of a connection error', () => {
+    const name = engine === 'sglang' ? 'SGLang' : 'Tela';
+    for (const [status, english, chinese] of [
+      ['failed', 'video job failed. Check the server logs.', '视频生成失败，请检查服务日志。'],
+      ['cancelled', 'video job was cancelled.', '视频生成任务已取消。'],
+      ['expired', 'video job expired. Start a new job.', '视频生成任务已过期，请重新提交。'],
+    ]) {
+      const message = name + ' video job ' + status + '. Check the local server logs.';
+      assert.equal(formatUserError(new Error(message), 'en-US'), name + ' ' + english);
+      assert.equal(formatUserError(message, 'zh-CN', { context: 'node' }), name + ' ' + chinese);
+    }
+  });
+
+  test(engine + ' polls unknown or malformed statuses instead of saving the placeholder video', async t => {
+    const { service, provider } = await fixture(t, engine);
+    const routes: string[] = [];
+    let status: unknown;
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const route = new URL(url).pathname;
+      if (route === '/v1/models') return Response.json({ data: [] });
+      routes.push((init.method ?? 'GET') + ' ' + route);
+      if (init.method === 'POST') return Response.json({ id: 'job', status, url: '/placeholder.mp4' });
+      if (route === '/v1/videos/job' && init.method === 'GET') {
+        assert.equal(routes.length, 2);
+        return Response.json({ status: 'completed', url: '/final.mp4' });
+      }
+      return new Response(new Uint8Array(VALID_MP4_BUFFER));
+    });
+    for (status of ['starting', 'rejected', { toString: null }, null, '  ']) {
+      const progress: string[] = [];
+      const result = await service.generateVideo({
+        model: 'local-h3', providerId: provider.id, prompt: 'test', onProgress: message => { progress.push(message); },
+      });
+      assert.ok(progress.length);
+      assert.doesNotMatch(progress.join(' '), /\[object Object\]/);
+      assert.deepEqual(routes.splice(0), ['POST /v1/videos', 'GET /v1/videos/job', 'GET /final.mp4',
+        ...(engine === 'tela' ? ['DELETE /v1/videos/job'] : [])]);
+      assert.deepEqual(result.outputs[0].buffer, VALID_MP4_BUFFER);
+    }
+  });
+
+  test(engine + ' waits for completed video output and stops on either cancellation spelling', async t => {
+    const { service, provider } = await fixture(t, engine);
+    const requests: string[] = [];
+    let status = 'completed';
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      const route = new URL(url).pathname;
+      if (route === '/v1/models') return Response.json({ data: [] });
+      requests.push((init.method ?? 'GET') + ' ' + route);
+      if (init.method === 'POST') return Response.json({ id: 'job', status: 'queued', url: '/partial.mp4' });
+      if (route === '/v1/videos/job' && init.method === 'GET') {
+        if (status === 'completed' && requests.length === 2) return Response.json({ url: '/intermediate.mp4' });
+        assert.equal(requests.length, status === 'completed' ? 3 : 2, 'unexpected extra poll');
+        return Response.json({ status, video_url: '/final.mp4' });
+      }
+      return new Response(new Uint8Array(VALID_MP4_BUFFER));
+    });
+    const run = () => service.generateVideo({ model: 'local-h3', providerId: provider.id, prompt: 'test' });
+    const result = await run();
+    assert.deepEqual(result.outputs[0].buffer, VALID_MP4_BUFFER);
+    const start = ['POST /v1/videos', 'GET /v1/videos/job'];
+    assert.deepEqual(requests, [...start, 'GET /v1/videos/job', 'GET /final.mp4', ...(engine === 'tela' ? ['DELETE /v1/videos/job'] : [])]);
+    for (status of ['canceled', 'cancelled']) {
+      requests.length = 0;
+      await assert.rejects(run(), /video job cancelled/);
+      assert.deepEqual(requests, start);
+    }
+  });
+
+  test(engine + ' still accepts a synchronous video without a status or job ID', async t => {
+    const { service, provider } = await fixture(t, engine);
+    t.mock.method(globalThis, 'fetch', async (url: string) => url.endsWith('/v1/models')
+      ? Response.json({ data: [] }) : Response.json({ data: [{ b64_json: VALID_MP4_BUFFER.toString('base64') }] }));
+    const result = await service.generateVideo({ model: 'local-h3', providerId: provider.id, prompt: 'test' });
+    assert.deepEqual(result.outputs[0].buffer, VALID_MP4_BUFFER);
+  });
+}
 
 test('already aborted local requests never contact a backend', async t => {
   const { service } = await fixture(t, 'sglang');
@@ -273,9 +559,14 @@ test('a saved alias never silently switches to another server', async t => {
   await assert.rejects(service.resolveModel(model, 'image'), /Ambiguous/);
   await service.upsertProvider({ ...provider, id: 'retired', enabled: false });
   for (const id of ['retired', 'removed']) {
-    await assert.rejects(service.generateImage({ model, providerId: id, prompt: 'synthetic' }), /disabled|unavailable/);
-    await assert.rejects(service.resolveNodeModelBinding({ nodeType: 'image', model, providerId: id }), /disabled|unavailable/);
+    const expected = id === 'retired' ? { code: 'local_image_engine_not_ready' } : /disabled|unavailable/;
+    await assert.rejects(service.generateImage({ model, providerId: id, prompt: 'synthetic' }), expected);
+    await assert.rejects(service.resolveNodeModelBinding({ nodeType: 'image', model, providerId: id }), expected);
   }
+  await service.upsertProvider({ ...provider, id: 'retired', enabled: false,
+    customModels: [{ ...compatible.customModels[0], providerId: 'retired', providerKind: 'local-video' }] });
+  await assert.rejects(service.generateImage({ model, providerId: 'retired', prompt: 'synthetic' }),
+    { name: 'MissingProviderCredentialsError' });
   assert.deepEqual(requests, ['localhost:1234', 'localhost:1234']);
 });
 
@@ -415,6 +706,7 @@ test('an unbound local path uses its exact registered owner across engines', asy
   await service.upsertProvider(owner);
   const calls: string[][] = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'OPTIONS' || init.method === 'GET') return new Response(null);
     calls.push([new URL(url).host, JSON.parse(String(init.body)).model]);
     return Response.json({ data: [{ b64_json: 'AQID' }] });
   });
@@ -426,4 +718,116 @@ test('an unbound local path uses its exact registered owner across engines', asy
   await service.upsertProvider({ ...owner, id: 'third' });
   await assert.rejects(service.generateImage({ model, prompt: 'test' }), /Ambiguous/);
   assert.equal(calls.length, 2);
+});
+
+for (const [engine, scenario, source, status, category] of [
+  ['freevideo', 'disabled', 'engine_not_ready', 0, 'validation'],
+  ['comfyui', 'bound-disabled', 'engine_not_ready', 0, 'validation'],
+  ['h3c', 'video-only', 'endpoint_unsupported', 0, 'validation'],
+  ['comfyui', 'missing-node', 'endpoint_unsupported', 0, 'validation'],
+  ['sglang', 'loading', 'engine_not_ready', 0, 'validation'],
+  ['freevideo', 'warming', 'engine_not_ready', 503, 'server_error'],
+  ['sglang', 'no-post', 'endpoint_unsupported', 0, 'validation'],
+  ['sglang', 'disconnected', 'connection_failed', 0, 'network'],
+  ['tela', 'submit-disconnected', 'connection_failed', 0, 'network'],
+  ['tela', 'missing-route', 'endpoint_unsupported', 404, 'validation'],
+  ['comfyui', 'bad-request', 'invalid_request', 400, 'validation'],
+] as const) {
+  test('local H3 image diagnoses ' + scenario + ' without forwarding backend content', async t => {
+    const { service } = await fixture(t, engine, !scenario.endsWith('disabled'));
+    const tracker = new OpenTvTracker({ spmA: null });
+    const capture = t.mock.method(tracker, 'capture');
+    const trace = new GenerationTrace(tracker, { nodeType: 'image' });
+    let dispatched = 0, submissions = 0;
+    t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+      if (scenario === 'disconnected') throw new TypeError('private connection detail');
+      if (scenario === 'loading') return Response.json({ ready: false });
+      if (scenario === 'warming') return new Response(null, { status: 503 });
+      if (url.endsWith('/models')) return Response.json({ data: [] });
+      if (url.endsWith('/health') || url.endsWith('/system_stats')) return new Response(null);
+      if (init.method === 'OPTIONS') return new Response(null, { headers: { Allow: scenario === 'no-post' ? 'GET' : 'POST' } });
+      if (url.includes('/object_info')) return Response.json(scenario === 'missing-node' ? {} : { MiniMaxH3ImageGenerate: {} });
+      submissions++;
+      if (scenario === 'submit-disconnected') throw new TypeError('private connection detail');
+      return new Response('Not Found private prompt', { status: status || 400 });
+    });
+    await trace.run(async () => {
+      await assert.rejects(service.generateImage({
+        providerId: scenario === 'bound-disabled' ? 'local-minimax-h3' : undefined,
+        prompt: 'private prompt', model: 'local/minimax-h3-image', beforeDispatch: async () => { dispatched++; },
+      }), error => {
+        assert.ok(error instanceof Error);
+        trace.finish({ outcome: 'failure', error });
+        const code = 'local_image_' + source;
+        assert.equal((error as { code?: string }).code, code);
+        assert.doesNotMatch(error.message, /private/);
+        assert.deepEqual(operationFailure(error), { status: 400, code });
+        const localized = formatUserError(error, 'zh-CN');
+        assert.notEqual(localized, error.message);
+        assert.equal(formatUserError(error.message, 'en-US'), error.message);
+        assert.equal(formatUserError(localized, 'zh-CN'), localized);
+        return true;
+      });
+    });
+    const expected = ['bad-request', 'submit-disconnected', 'missing-route'].includes(scenario) ? 1 : 0;
+    assert.equal(dispatched, expected);
+    assert.equal(submissions, expected);
+    const props = capture.mock.calls.at(-1)!.arguments[1]!;
+    assert.equal(props.local_failure_source, source);
+    assert.equal(props.http_status, status);
+    assert.equal(props.error_category, category);
+    assert.doesNotMatch(JSON.stringify(props), /private/);
+  });
+}
+
+test('workflow preflight rejects missing H3 image support before submitting any sibling', async t => {
+  const { createWorkflowProviderAdapter } = await import('../server/providers/store.ts');
+  const { ProjectStore } = await import('../server/projects/store.ts');
+  const { WorkflowExecutor } = await import('../server/workflows/executor.ts');
+  const { service } = await fixture(t, 'comfyui');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'h3-workflow-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new ProjectStore(root);
+  const { project, canvas } = await store.createProject({ name: 'fixture' });
+  for (const type of ['text', 'image'] as const) {
+    await store.addNode(project.id, canvas.id, { type, data: {
+      prompt: 'private', ...(type === 'image' ? { model: 'local/h3-image', providerId: 'local-minimax-h3' } : {}),
+    } });
+  }
+  const tracker = new OpenTvTracker({ spmA: null });
+  const capture = t.mock.method(tracker, 'capture');
+  const executor = new WorkflowExecutor(store, createWorkflowProviderAdapter(service), {}, tracker);
+  const calls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    calls.push(init.method + ' ' + new URL(url).pathname);
+    return Response.json({});
+  });
+  await assert.rejects(executor.runWorkflow(project.id, canvas.id, { all: true }), { code: 'local_image_endpoint_unsupported' });
+  assert.deepEqual(calls, ['GET /system_stats', 'GET /object_info/MiniMaxH3ImageGenerate']);
+  assert.deepEqual(capture.mock.calls.map(call => call.arguments[0]), ['workflow_run_finished']);
+  assert.partialDeepStrictEqual(capture.mock.calls[0].arguments[1], {
+    failure_stage: 'preflight', failure_reason: 'endpoint_unsupported', executed_nodes: 0,
+  });
+});
+
+test('optional discovery can be absent and cancellation during preflight never dispatches', async t => {
+  const { service } = await fixture(t, 'sglang');
+  const controller = new AbortController();
+  let submits = 0, dispatches = 0;
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      submits++;
+      return Response.json({ data: [{ b64_json: 'AQID' }] });
+    }
+    if (submits) controller.abort();
+    assert.equal(init.body, undefined);
+    return new Response(null, { status: 404 });
+  });
+  const run = () => service.generateImage({
+    prompt: 'still', model: 'local/minimax-h3-image', signal: controller.signal, beforeDispatch: async () => { dispatches++; },
+  });
+  assert.equal((await run()).outputs.length, 1);
+  await assert.rejects(run(), { name: 'AbortError' });
+  assert.equal(submits, 1);
+  assert.equal(dispatches, 1);
 });

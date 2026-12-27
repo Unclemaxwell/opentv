@@ -135,7 +135,9 @@ test('Mac never hands a ZIP to Squirrel before the final online check and waits 
         else this.emit(mode === 'no-offer' ? 'update-not-available' : 'update-downloaded');
       },
     });
+    const downloads = [];
     const updates = createDesktopUpdates({
+      report: event => { if (event.type === 'download_finished') downloads.push(event.outcome); },
       packaged: true, platform: 'darwin', signed: async () => true, nativeMacUpdater: native,
       load: async () => updater, showReady() {},
     });
@@ -148,6 +150,7 @@ test('Mac never hands a ZIP to Squirrel before the final online check and waits 
       reason => actions.push(reason), { report: event => events.push(event), staged: () => updates.staged, flush: async () => {} },
       updates.prepareInstall);
     await shutdown.restartAndInstall(updater, '1.0.1');
+    assert.deepEqual(downloads, ['success']);
     assert.equal(handoffs, ['same', 'signature', 'no-offer'].includes(mode) ? 1 : 0);
     for (const name of ['update-downloaded', 'update-not-available', 'error']) assert.equal(native.listenerCount(name), 0);
     assert.equal(Boolean(updates.staged), mode === 'same' || mode === 'offline');
@@ -271,7 +274,12 @@ export function installTests({ nsisFixture, readyFixture, readyOffer, tick, desk
     const first = updates.prepareInstall();
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(requests, 1);
+    let settled = false;
+    first.then(() => { settled = true; });
     t.mock.timers.tick(3000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false);
+    t.mock.timers.tick(7000);
     assert.equal((await first).status, 'offline');
     assert.equal(updates.staged.target, '1.2.3');
     const retry = updates.prepareInstall();
@@ -1047,7 +1055,7 @@ test('a late response must not clear a newer feed check before installation', as
   await updates.check('startup');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const timed = updates.prepareInstall();
-  t.mock.timers.tick(3000);
+  t.mock.timers.tick(10_000);
   assert.equal((await timed).status, 'offline');
   const manual = updates.check('manual');
   await new Promise(resolve => setImmediate(resolve));

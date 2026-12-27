@@ -1,22 +1,16 @@
+import type { ModelPricing } from './model-pricing.ts';
 import type { AssetRef } from './asset-types.ts';
-import type { EditorSubtitleItem, SubtitleStyleKind } from './editor-subtitle.ts';
+import type { EditorSubtitleItem, ShotCaption, SubtitleStyleKind } from './editor-subtitle.ts';
 export type { EditorSubtitleItem, SubtitleStyleKind } from './editor-subtitle.ts';
 import type { TelemetryPreferences } from './telemetry-consent.ts';
 import type {
-  AgentApproval,
-  AgentChoiceCard,
-  AgentChoiceCardResponse,
+  AgentApproval, AgentChoiceCard, AgentChoiceCardResponse,
   AgentDiscoveryKind,
   AgentErrorCode,
   AgentFileOperation,
   AgentFollowUpMode,
-  AgentMessagePhase,
-  AgentModelOption,
-  AgentPermissionMode,
-  AgentSessionState,
-  AgentToolEvent,
-  AgentTurnActivity, AgentTurnFeedback,
-  AgentUsage,
+  AgentMessagePhase, AgentModelOption, AgentPermissionMode, AgentSessionState,
+  AgentToolEvent, AgentTurnActivity, AgentTurnFeedback, AgentUsage,
 } from './agent-types.ts';
 import type { LinkBilling } from './link-billing.ts';
 import type { NodeStylePresets } from './node-presets.ts';
@@ -47,7 +41,7 @@ export type ModelModality = 'text' | 'image' | 'video' | 'audio';
 
 export type CostTier = 'budget-10x' | 'standard' | 'flagship';
 
-export type AspectRatio = 'auto' | '9:16' | '16:9' | '1:1' | '4:3' | '3:4' | '3:2' | '2:3' | '21:9' | '2.39:1';
+export type AspectRatio = 'auto' | '9:16' | '16:9' | '1:1' | '4:3' | '3:4' | '3:2' | '2:3' | '21:9' | '9:21' | '5:4' | '4:5' | '2:1' | '1:2' | '2.39:1';
 
 export * from './asset-types.ts';
 
@@ -74,7 +68,7 @@ export interface VideoOrder {
   id: string;
   /** Each item in a batch has its own order but shares the execution receipt. */
   jobId?: string;
-  /** Server-only receipt. Always rebuild the authenticated request from the current account. */
+  compatible?: import('./video-upscale.ts').VideoChannelReceipt;
   taskUrl?: string;
   waitTimedOut?: boolean | 'needs_reconciliation';
   taskId: string;
@@ -159,10 +153,11 @@ export interface NodeTake {
   /** Only file-derived dimensions and durations are present on these outputs.
    * Older video outputs may instead contain the requested duration. */
   outputMetadataSource?: 'file';
+  upscaleNeedsReview?: true; /** An expanded picture kept as the model returned it. */ originalMissing?: true;
   outputAssets?: AssetRef[];
 }
 
-export interface ScriptShot {
+export interface ScriptShot extends ShotCaption {
   handoff?: 'continue' | 'reverse' | 'reset';
   sceneId?: string;
   lines?: import('./scene-dialogue.ts').SceneLine[];
@@ -175,11 +170,11 @@ export interface ScriptShot {
   characters?: string[];
   visualPrompt: string;
   motionPrompt?: string;
-  dialogue?: string;
   sfxPrompt?: string;
   durationSec: number;
   imageNodeId?: string;
   videoNodeId?: string;
+  visualBindingDetached?: true;
   audioNodeId?: string;
 }
 
@@ -374,6 +369,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   aspectRatio?: AspectRatio;
   resolution?: string;
   outscale?: number;
+  videoUpscaleUrl?: string;
   durationSec?: number;
   generateAudio?: boolean;
   batchCount?: number;
@@ -405,13 +401,15 @@ export interface CanvasNodeData extends Record<string, unknown> {
   };
   adaptFrameReview?: { key: string; frameId: string; status: 'clear' | 'hold' | 'unavailable'; correction?: string };
   inputAssets?: AssetRef[];
+  imageMask?: import('./image-mask.ts').ImageMask; imageExpand?: import('./image-expand.ts').ImageExpand;
   outputAssets?: AssetRef[];
   outputText?: string;
   lastJobId?: string;
+  batchWarning?: number;
   lastCostUsd?: number;
   lastDurationMs?: number;
   errorMessage?: string;
-  errorCode?: 'insufficient_balance' | 'tier_limit_exceeded' | 'auth_expired' | 'rate_limited' | 'video_concurrency_limit_exceeded';
+  errorCode?: 'input_image_rejected' | 'insufficient_balance' | 'tier_limit_exceeded' | 'auth_expired' | 'rate_limited' | 'video_concurrency_limit_exceeded';
   autoCreateWorkflow?: boolean;
   takeHistory?: NodeTake[];
   activeTakeIndex?: number;
@@ -584,10 +582,10 @@ export interface AssetItem extends AssetRef {
 
 export type ProviderKind =
   | 'opendesign-account'
-  | 'atlascloud'
+  | 'atlascloud' | 'runway'
   | 'openai-compatible'
   | 'fal'
-  | 'wavespeed'
+  | 'wavespeed' | 'imagineart'
   | 'local-video'
   | 'local-agent';
 
@@ -628,8 +626,8 @@ export type ProviderConnectionErrorCode =
   | 'tls_error'
   | 'invalid_url'
   | 'network_unreachable';
-
 export interface ProviderTestResult {
+  missingVideoNodes?: string[];
   ok: boolean;
   message: string;
   errorCode?: ProviderConnectionErrorCode;
@@ -653,9 +651,9 @@ export interface ModelParamSpec {
 }
 
 import type { CompatibleModelInfo, ModelCapabilities } from './model-types.ts';
-export type { CompatibleModelDeclaration, CompatibleModelInfo, CompatibleProtocol, ModelCapabilities, ModelOutputProfile } from './model-types.ts';
+export type { CompatibleModelDeclaration, CompatibleModelInfo, CompatibleProtocol, ModelCapabilities, ModelOutputProfile, VideoAudioCapability } from './model-types.ts';
 
-export interface ModelDescriptor {
+export interface ModelDescriptor extends ModelPricing {
   /** Compatible catalog provenance. Only the resolved top-level modes and capabilities are executable. */
   compatible?: CompatibleModelInfo;
   id: string;
@@ -667,10 +665,6 @@ export interface ModelDescriptor {
   categories: string[];
   description?: string;
   costTier: CostTier;
-  priceUsd?: number;
-  priceUsdByResolution?: Record<string, number>;
-  priceUnit?: 'image' | 'second' | '1m-tokens' | 'request' | '1k-chars' | 'character';
-  priceLabel?: string;
   supportedModes?: string[];
   defaultParams?: Record<string, string | number | boolean>;
   paramSpecs?: ModelParamSpec[];
@@ -714,7 +708,8 @@ export interface OpenDesignWorkspaceSummary {
 import type { OpenDesignBillingOverview } from './workspace-billing.ts';
 export type { OpenDesignBillingOverview } from './workspace-billing.ts';
 
-export interface AccountStatus {
+import type { AccountLoginStatus } from './account-login.ts';
+export interface AccountStatus extends AccountLoginStatus {
   credentialError?: 'KEYCHAIN_UNAVAILABLE';
   mode: 'opendesign' | 'byok' | 'hybrid';
   signedIn: boolean;
@@ -738,12 +733,6 @@ export interface AccountStatus {
   billingSyncWarning?: string;
   connectorInstalled: boolean;
   connectorVersion?: string;
-  loginPending?: boolean;
-  loginId?: string;
-  loginError?: import('./account-login.ts').LoginError;
-  browserOpenFailed?: boolean;
-  reauthRequired?: boolean;
-  authUrl?: string;
   error?: string;
   checkedAt: string;
 }
@@ -874,7 +863,7 @@ export interface AgentMessage {
 
 export type AgentExecutionMode = 'auto' | 'plan' | 'canvas-only';
 
-export interface AgentQueuedMessage {
+export interface AgentQueuedMessage extends Pick<UserSettingsConfig, 'locale'> {
   id: string;
   requestId: string;
   content: string;
@@ -955,6 +944,8 @@ export interface AgentSession {
 }
 
 export interface WorkflowJob {
+  nodeFailures?: import('./workflow-scope.ts').NodeFailure[];
+  batchWarning?: number;
   workflowJobId?: string;
   videoDispatch?: { status: 'submitting' | 'stopped'; workspaceId?: string };
   videoTask?: Pick<VideoOrder, 'taskId' | 'workspaceId' | 'status' | 'actualCostUsd'>;
@@ -1049,24 +1040,7 @@ export interface AppEvent {
   timestamp: string;
 }
 
-export interface ScultaStatus {
-  available: boolean;
-  mode: 'native' | 'npx' | 'missing';
-  binaryPath?: string;
-  version?: string;
-  npxAvailable: boolean;
-  hint?: string;
-}
-
-export interface ScultaPreset {
-  id: string;
-  name: string;
-  nameEn: string;
-  category: 'scene' | 'prop' | 'architecture';
-  description: string;
-  unit?: 'm' | 'mm';
-  code: string;
-}
+export type { ScultaStatus, ScultaPreset } from './sculta.ts';
 
 export interface ScultaBuildResult {
   glbAsset: AssetItem;

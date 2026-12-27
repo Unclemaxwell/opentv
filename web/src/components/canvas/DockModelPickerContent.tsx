@@ -1,3 +1,5 @@
+import { useI18n } from '@/store/useI18n';
+import { LoginButton } from '../common/LoginButton';
 import React, { useState } from 'react';
 import { useMembership } from '../billing/useMembership';
 import { benefitLabel } from '../billing/MembershipView';
@@ -17,6 +19,21 @@ import { modelKey } from '@/platform/models';
 import { hasConfiguredByokProvider, isPaidMultimodalPlan } from '@/utils/monetization';
 import type { VideoModelSelectionPlan } from './nodeModeSelection';
 
+export function DockModelLabel({ modelId, providerId, label, missing, tone }: {
+  modelId: string; providerId?: string; label: string; missing?: string[]; tone?: string;
+}) {
+  const copy = useI18n();
+  return <>
+    <ModelAvatar modelId={modelId} providerId={providerId} size="xs" preferMark />
+    <span className="otv-dock-inline-label">{label}</span>
+    {missing?.length ? (
+      <span className="otv-badge otv-badge-warning" title={missing.join(', ') + ' · ' + copy.videoNodeHelp}>
+        {copy.missingVideoNodes}
+      </span>
+    ) : tone && <span className="otv-dock-model-dot" data-tone={tone} aria-hidden="true" />}
+  </>;
+}
+
 export interface IncompatibleModelEntry {
   model: ModelDescriptor;
   plan: VideoModelSelectionPlan;
@@ -28,6 +45,7 @@ interface DockModelPickerContentProps {
   onModelTabChange: (tab: ModelModality) => void;
   modelSearch: string;
   onModelSearchChange: (q: string) => void;
+  videoWarnings?: Record<string, string[] | undefined>;
   filteredModels: ModelDescriptor[];
   incompatibleModels?: IncompatibleModelEntry[];
   activeModeLabel?: string;
@@ -52,6 +70,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
   onModelTabChange,
   modelSearch,
   onModelSearchChange,
+  videoWarnings,
   filteredModels,
   incompatibleModels = [],
   activeModeLabel,
@@ -69,6 +88,11 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
   onOpenLocalH3Settings,
   onOpenLocalAgentsSettings,
 }) => {
+  const copy = useI18n();
+  const videoWarning = (model: ModelDescriptor) => {
+    const missing = videoWarnings?.[model.providerId];
+    return model.modality === 'video' && missing?.length ? missing.join(', ') + ' · ' + copy.videoNodeHelp : undefined;
+  };
   const view = useMembership(modelTab === 'video' && pricing && !!accountStatus?.signedIn);
   const [expanded, setExpanded] = useState<string>();
   const renderModelRow = (m: ModelDescriptor) => {
@@ -78,7 +102,8 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
     const percent = view.data?.discounts.find(row => row.model === slug)?.discountPercent;
     const tag = top?.kind === 'unlimited' ? view.text.unlimited
       : top ? view.text.off(top.discountPercent) : percent ? view.text.off(percent) : undefined;
-    const available = isModelAvailable(m);
+    const warning = videoWarning(m);
+    const available = !warning && isModelAvailable(m);
     const active = available && (m === currentModel || (currentModel !== undefined && modelKey(m) === modelKey(currentModel)));
     const meta = getModelPresentation(m);
     const summary = isZh ? meta.summaryZh : meta.summaryEn;
@@ -96,7 +121,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
         data-available={available ? 'true' : 'false'}
         data-model-group={m.providerKind === 'local-agent' ? 'local-agent' : 'cloud'}
         data-testid={m.providerKind === 'local-agent' ? `dock-local-agent-${m.id.replace(/^local-agent\//, '')}` : undefined}
-        title={!available ? m.disabledReason || (isZh ? '当前不可用' : 'Unavailable') : undefined}
+        title={warning ?? (!available ? m.disabledReason || (isZh ? '当前不可用' : 'Unavailable') : undefined)}
         className={cn(
           'otv-mention-item otv-model-row',
           active && 'active',
@@ -126,7 +151,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
               )}
             </div>
             <div className="otv-model-row-desc">
-              {!available && m.disabledReason ? m.disabledReason : summary}
+              {warning ? copy.missingVideoNodes : !available && m.disabledReason ? m.disabledReason : summary}
             </div>
           </div>
           <span className="otv-sr-only">{m.id}</span>
@@ -169,13 +194,14 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
   };
 
   const renderIncompatibleModelRow = ({ model: m, plan }: IncompatibleModelEntry) => {
-    const available = isModelAvailable(m);
+    const warning = videoWarning(m);
+    const available = !warning && isModelAvailable(m);
     const meta = getModelPresentation(m);
     const primaryTag = meta.tags[0];
-    const note =
+    const note = warning ?? (
       !available && m.disabledReason
         ? m.disabledReason
-        : plan.incompatibilityNote || (isZh ? meta.summaryZh : meta.summaryEn);
+        : plan.incompatibilityNote || (isZh ? meta.summaryZh : meta.summaryEn));
 
     return (
       <div
@@ -184,7 +210,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
         data-compatible="false"
         data-target-mode={plan.targetMode}
         data-model-group="cloud"
-        title={note}
+        title={warning ? copy.missingVideoNodes : note}
         className={cn(
           'otv-model-row otv-model-row--incompatible',
           !available && 'otv-mention-item--disabled',
@@ -210,7 +236,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
               )}
             </div>
             <div className="otv-model-row-desc otv-model-row-desc--wrap">
-              {note}
+              {warning ? copy.missingVideoNodes : note}
             </div>
           </div>
           <span className="otv-sr-only">{m.id}</span>
@@ -286,7 +312,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
           <span style={{ fontSize: 'var(--od-text-xs)', fontWeight: 500 }}>
             {isZh ? '免配 Key 一键直连多模态托管模型' : 'Zero-key hosted multimodal models'}
           </span>
-          <Button
+          <LoginButton
             type="button"
             variant="primary"
             size="sm"
@@ -294,7 +320,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
             onClick={onSignIn}
           >
             <span>{isZh ? '登录 OpenDesign' : 'Sign in'}</span>
-          </Button>
+          </LoginButton>
         </div>
       )}
 
@@ -405,8 +431,9 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
       )}
 
       {modelTab === 'video' &&
-        !filteredModels.some((m) => m.providerId === 'local-minimax-h3') &&
-        !incompatibleModels.some((entry) => entry.model.providerId === 'local-minimax-h3') && (
+        (videoWarnings?.['local-minimax-h3']?.length ||
+          (!filteredModels.some((m) => m.providerId === 'local-minimax-h3') &&
+            !incompatibleModels.some((entry) => entry.model.providerId === 'local-minimax-h3'))) ? (
         <div className="otv-model-local-footer">
           <Button
             type="button"
@@ -419,7 +446,7 @@ export const DockModelPickerContent: React.FC<DockModelPickerContentProps> = ({
             <span style={{ opacity: 0.75 }}>{isZh ? '去启动 / 查看进度 →' : 'Setup / Status →'}</span>
           </Button>
         </div>
-      )}
+      ) : null}
     </>
   );
 };

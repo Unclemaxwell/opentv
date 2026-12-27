@@ -1,7 +1,11 @@
+import { useMediaRetry } from '../MediaRetryActions';
+import { failureGuide, localizeWorkflowSummary, warningCount } from '@/i18n/workflow-failure';
+import { editRecoveryId } from '../editRecovery';
+import { LoginButton } from '../../common/LoginButton';
 import { mediaLimitMessage, sanitizeUserErrorMessage } from '@shared/media-limit';
 import { displayNodeLabel } from '@/utils/nodeVisuals';
 import { animateSpinner } from '@/utils/animateSpinner';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Handle, Position, useStore, useUpdateNodeInternals } from '@xyflow/react';
 import RiArrowRightUpLine from 'open-design-ui/icons/arrow-right-up-line';
 import RiErrorWarningLine from 'open-design-ui/icons/error-warning-line';
@@ -20,11 +24,12 @@ import {
 import { validateCanvasNodeMediaHealth } from '@shared/node-validation';
 import { isOpenDesignVideoDownloadError } from '@shared/video-download-error';
 import type { CanvasNodeData, NodeType } from '@shared/types';
+import { localMediaMessage } from '@/i18n/local-media';
 import { membership } from '@/i18n/membership';
 import { isPaidMultimodalPlan, nodeErrorHookId } from '@/utils/monetization';
 import { planLabel, useAppStore } from '@/store/useAppStore';
 import { useI18n } from '@/store/useI18n';
-import { formatUserError, isContentSafetyError } from '@/utils/errorDisplay';
+import { imagineArtFailure, formatUserError, isContentSafetyError } from '@/utils/errorDisplay';
 import { AttributedOutboundLink } from '../../common/AttributedOutboundLink';
 import { createTrackingEntryId, trackUiClick } from '@/tracking/tracert';
 import { useElementViewed } from '@/tracking/useElementViewed';
@@ -32,6 +37,7 @@ import { NodeGenerationOverlay } from '../../common/LoadingStates';
 import { focusCanvasNode, getNodeTypeIcon } from '../../drawers/NodeListDrawer';
 import { useCanvasInteraction } from '../CanvasInteractionContext';
 import { useNodeRunAvailability } from '../useMissingAccountModel';
+import { NodeBalanceCost } from '../NodeBalanceCost';
 import { NodeActions } from './NodeActions';
 import { RecoverableMedia } from './RecoverableMedia';
 
@@ -46,6 +52,7 @@ interface NodeFrameProps {
   layoutSignature?: string;
   eyebrowRight?: string;
   onPreview?: () => void;
+  onExpand?: () => void;
   retryPreview?: () => void;
   children: React.ReactNode;
 }
@@ -61,6 +68,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
   layoutSignature,
   eyebrowRight,
   onPreview,
+  onExpand,
   retryPreview,
   children,
 }) => {
@@ -123,6 +131,8 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
   const isBusy = isActive || isQueued;
   const isUploading = data.uploadState === 'uploading';
   const isError = data.status === 'error';
+  const mediaBatches = useAppStore(s => s.health?.mediaBatches);
+  const batchWarning = isError && data.batchWarning && warningCount(data.batchCount);
   const pricingEnabled = useAppStore(s => s.runtimeConfig.featureFlags.pricingPageEnabled);
   const isVideoDownloadFailure = isOpenDesignVideoDownloadError(data.errorMessage);
   const errorHookId = nodeErrorHookId(data.errorCode, isVideoDownloadFailure);
@@ -148,8 +158,8 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
     ? membership[locale].tierFailure
     : isVideoDownloadFailure
       ? sanitizeUserErrorMessage(data.errorMessage, isZh)
-      : mediaLimitMessage(data.errorCode, isZh) ?? sanitizeUserErrorMessage(data.errorMessage, isZh);
-  const rejectedInput = isError && !data.errorCode && (nodeType === 'video' || nodeType === 'image') &&
+      : mediaLimitMessage(data.errorCode, isZh) ?? localMediaMessage(data.errorMessage, locale) ?? sanitizeUserErrorMessage(data.errorMessage, isZh);
+  const rejectedInput = isError && (!data.errorCode || data.errorCode === 'input_image_rejected') && (nodeType === 'video' || nodeType === 'image') &&
     !!errorMessage && isContentSafetyError(errorMessage);
   const hasOpenOrder = useAppStore(s => rejectedInput && nodeType === 'video' &&
     s.getActiveProject()?.videoOrders?.some(order => order.canvasId === s.activeCanvasId &&
@@ -162,17 +172,24 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
     () => ({ id, type: nodeType, position: { x: 0, y: 0 }, data }),
     [id, nodeType, data],
   );
+  const { retry } = useMediaRetry(nodeSnapshot, activeCanvas, !isError);
+  const retryState = retry === 'error' ? 'check' : retry?.state;
+  const orderMessage = retryState === 'lookup' ? t.mediaRetry.canCheck
+    : retryState === 'retry' || retryState === 'expired' || retryState === 'check' ? t.mediaRetry.unconfirmed
+    : retryState === 'charged' ? t.mediaRetry.charged : undefined;
+  const models = useAppStore(s => s.models);
   const modelAvailability = useNodeRunAvailability(nodeSnapshot);
   const mediaIssue = useMemo(
     () =>
       validateCanvasNodeMediaHealth(activeCanvas, nodeSnapshot, {
         locale,
         entities: activeEntities,
-        mediaHealth: canvasMediaHealth,
+        models, mediaHealth: canvasMediaHealth,
       }),
-    [activeCanvas, nodeSnapshot, locale, activeEntities, canvasMediaHealth],
+    [activeCanvas, nodeSnapshot, locale, activeEntities, models, canvasMediaHealth],
   );
-  const runDisabledReason = !modelAvailability.ready
+  const recoverEdit = useAppStore(s => editRecoveryId(s, nodeSnapshot));
+  const runDisabledReason = recoverEdit ? undefined : !modelAvailability.ready
     ? modelAvailability.reason
     : mediaIssue?.message;
 
@@ -231,7 +248,29 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
       : 'right'
     : undefined;
 
+  const nodesConnectable = useStore((s) => s.nodesConnectable);
+
+  const resetMagneticHandle = useCallback((side: 'left' | 'right') => {
+    const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
+    if (!handleEl) return;
+    delete handleEl.dataset.magnetic;
+    handleEl.style.setProperty('--otv-mag-x', '0px');
+    handleEl.style.setProperty('--otv-mag-y', '0px');
+  }, []);
+
+  // Unmounting the magnetic zones skips mouseleave; clear any active handle offset explicitly.
+  useEffect(() => {
+    if (!nodesConnectable) {
+      resetMagneticHandle('left');
+      resetMagneticHandle('right');
+    }
+  }, [nodesConnectable, resetMagneticHandle]);
+
   const updateMagneticHandle = (side: 'left' | 'right', clientX: number, clientY: number) => {
+    if (!nodesConnectable) {
+      resetMagneticHandle(side);
+      return;
+    }
     if (handleDownRef.current || activeConnect) return;
     const nodeEl = nodeRootRef.current;
     const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
@@ -262,26 +301,16 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
     handleEl.dataset.magnetic = 'true';
   };
 
-  const resetMagneticHandle = (side: 'left' | 'right') => {
-    const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
-    if (!handleEl) return;
-    delete handleEl.dataset.magnetic;
-    handleEl.style.setProperty('--otv-mag-x', '0px');
-    handleEl.style.setProperty('--otv-mag-y', '0px');
-  };
-
   const handleMagneticLeave = (side: 'left' | 'right', relatedTarget: EventTarget | null) => {
     if (handleDownRef.current?.side === side) return;
     const zoneEl = side === 'left' ? leftZoneRef.current : rightZoneRef.current;
     const handleEl = side === 'left' ? leftHandleRef.current : rightHandleRef.current;
-    const related = relatedTarget as Node | null;
+    const related = relatedTarget instanceof Node ? relatedTarget : null;
     if (related && (zoneEl?.contains(related) || handleEl?.contains(related))) {
       return;
     }
     resetMagneticHandle(side);
   };
-
-  const nodesConnectable = useStore((s) => s.nodesConnectable);
 
   const handlePortMouseDown = (e: React.MouseEvent, side: 'left' | 'right') => {
     if (!nodesConnectable || e.button !== 0) return;
@@ -402,19 +431,22 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
           queued={isQueued}
           runDisabledReason={runDisabledReason}
           onPreview={previewKey && readyPreview !== previewKey ? undefined : onPreview}
+          onExpand={previewKey && readyPreview !== previewKey ? undefined : onExpand}
         />
       )}
 
       {hasInput && (
         <>
-          <div
-            ref={leftZoneRef}
-            className="otv-handle-zone otv-handle-zone-left nodrag"
-            aria-hidden="true"
-            onMouseMove={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
-            onMouseDown={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
-            onMouseLeave={(e) => handleMagneticLeave('left', e.relatedTarget)}
-          />
+          {nodesConnectable && (
+            <div
+              ref={leftZoneRef}
+              className="otv-handle-zone otv-handle-zone-left nodrag"
+              aria-hidden="true"
+              onMouseMove={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
+              onMouseDown={(e) => updateMagneticHandle('left', e.clientX, e.clientY)}
+              onMouseLeave={(e) => handleMagneticLeave('left', e.relatedTarget)}
+            />
+          )}
           <Handle
             ref={leftHandleRef}
             type="target"
@@ -475,7 +507,8 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
         const isOtherWorkspaceTierFailure =
           data.errorCode === 'tier_limit_exceeded' && !showTierUpgrade && Boolean(errorMessage);
         const mediaLimitErr = isOtherWorkspaceTierFailure ? undefined : mediaLimitMessage(data.errorCode, isZh);
-        const displayError =
+        const wrapError = !!orderMessage || data.errorCode === 'input_image_rejected' || !!imagineArtFailure(errorMessage || errorSummary) || !!localMediaMessage(data.errorMessage, locale);
+        const displayError = orderMessage ?? (
           data.errorCode === 'auth_expired'
             ? errorSummary
             : isVideoDownloadFailure
@@ -483,17 +516,19 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
             : isOtherWorkspaceTierFailure
               ? errorMessage
               : mediaLimitErr ??
-                formatUserError(errorMessage || errorSummary, isZh ? 'zh-CN' : 'en-US', {
-                  errorCode: data.errorCode,
+                formatUserError(errorMessage || errorSummary, locale, {
+                  errorCode: data.errorCode, batchWarning: !!batchWarning,
                   context: 'node',
-                });
+                }));
         return (
-        <div role="alert" className="otv-node-error-strip nodrag" title={errorMessage || errorSummary}>
+        <div role="alert" className="otv-node-error-strip nodrag" title={wrapError ? displayError : localizeWorkflowSummary(errorMessage || errorSummary, locale)}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--od-space-6)', minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--od-space-6)' }}>
               <RiErrorWarningLine size={12} className="otv-node-error-icon" />
-              <span className="otv-node-error-summary">{displayError}</span>
+              <span className="otv-node-error-summary" data-wrap={wrapError || undefined}>{displayError}</span>
             </div>
+            {!!batchWarning && <span className="otv-batch-warning">{mediaBatches ? t.mediaRetry.hint : failureGuide[locale].batch(batchWarning)}</span>}
+            {errorHookId === 'node_402_topup' && <NodeBalanceCost node={nodeSnapshot} />}
             {rejectedInput && !hasOpenOrder && (
               <Button
                 type="button"
@@ -556,7 +591,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
                   </AttributedOutboundLink>
                 )}
                 {data.errorCode === 'auth_expired' && (
-                  <Button
+                  <LoginButton
                     type="button"
                     variant="primary"
                     size="sm"
@@ -566,7 +601,7 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
                     onClick={() => void loginOpenDesign({ hookId: 'session_expired_401', entryId: errorEntryId })}
                   >
                     <span>{isZh ? '重新登录' : 'Sign in again'}</span>
-                  </Button>
+                  </LoginButton>
                 )}
                 {data.errorCode !== 'auth_expired' && (
                   <Button
@@ -598,14 +633,16 @@ export const NodeFrame: React.FC<NodeFrameProps> = ({
 
       {hasOutput && primaryOutput && (
         <>
-          <div
-            ref={rightZoneRef}
-            className="otv-handle-zone otv-handle-zone-right nodrag"
-            aria-hidden="true"
-            onMouseMove={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
-            onMouseDown={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
-            onMouseLeave={(e) => handleMagneticLeave('right', e.relatedTarget)}
-          />
+          {nodesConnectable && (
+            <div
+              ref={rightZoneRef}
+              className="otv-handle-zone otv-handle-zone-right nodrag"
+              aria-hidden="true"
+              onMouseMove={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
+              onMouseDown={(e) => updateMagneticHandle('right', e.clientX, e.clientY)}
+              onMouseLeave={(e) => handleMagneticLeave('right', e.relatedTarget)}
+            />
+          )}
           <Handle
             ref={rightHandleRef}
             type="source"

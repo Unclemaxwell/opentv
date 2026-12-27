@@ -1,3 +1,4 @@
+import { imagineArtFailureMessage } from './imagineart-failure.ts';
 import type {
   AgentApproval,
   AgentChoiceCard,
@@ -10,7 +11,7 @@ import type {
   AgentToolEvent,
 } from './agent-types.ts';
 import type { AgentMessage, LocalAgentInfo } from './types.ts';
-import { mediaLimitMessage } from './media-limit.ts';
+import { mediaLimitMessage, requiredCreditsLabel } from './media-limit.ts';
 import { isOpenDesignVideoDownloadError, videoDownloadAuthExpiredMessage, videoDownloadFailureMessage } from './video-download-error.ts';
 export {
   isSessionSnapshotStale,
@@ -214,7 +215,7 @@ export function classifyAgentTool(
 
   // 1. OpenTV first-class canvas, media, project & workflow tools
   switch (canonicalOpenTv) {
-    case 'opentv_get_canvas':
+    case 'opentv_get_canvas': case 'opentv_validate_canvas':
     case 'opentv_get_project_snapshot':
       return {
         category: 'canvas',
@@ -1447,9 +1448,9 @@ function humanizeRawAgentError(raw: string, isZh: boolean): string | undefined {
   if (/\btier_limit_exceeded\b/i.test(trimmed)) {
     return mediaLimitMessage('tier_limit_exceeded', isZh);
   }
-  if (/\binsufficient_balance\b|\bHTTP\s*402\b/i.test(trimmed)) {
+  if (trimmed === mediaLimitMessage('insufficient_balance', false) ||
+      /\binsufficient_balance\b|\bHTTP\s*402\b/i.test(trimmed) || requiredCreditsLabel.test(trimmed))
     return mediaLimitMessage('insufficient_balance', isZh);
-  }
   if (/\bCANVAS_REVISION_CONFLICT\b/i.test(trimmed)) {
     return mediaLimitMessage('CANVAS_REVISION_CONFLICT', isZh);
   }
@@ -1474,6 +1475,8 @@ export function formatConsumerAgentError(
   isZh = true,
 ): { summary: string; detail?: string } {
   const trimmed = (rawError || '').trim();
+  const imagineArt = imagineArtFailureMessage(trimmed, isZh);
+  if (imagineArt) return { summary: imagineArt };
   if (/thread\s+[0-9a-f-]+\s+already has an active writer/i.test(trimmed)) {
     return {
       summary: isZh
@@ -1499,13 +1502,9 @@ export function formatConsumerAgentError(
     };
   }
   const friendlyLimit = humanizeRawAgentError(trimmed, isZh);
-  if (friendlyLimit) {
-    return {
-      summary: friendlyLimit,
-      detail: trimmed,
-    };
-  }
-  return { summary: trimmed };
+  if (!friendlyLimit) return { summary: trimmed };
+  const detail = requiredCreditsLabel.test(trimmed) ? undefined : trimmed;
+  return { summary: friendlyLimit, detail };
 }
 
 export const CANVAS_EDIT_DECLINED = 'Canvas edit was not approved. Retry and click “Approve”.';
@@ -1628,7 +1627,7 @@ export function formatAgentToolSummary(
   if (!raw) return undefined;
   if (raw === CANVAS_EDIT_DECLINED) return localizeAgentToolLabel(raw, isZh);
 
-  const friendlyError = humanizeRawAgentError(raw, isZh);
+  const friendlyError = imagineArtFailureMessage(raw, isZh) ?? humanizeRawAgentError(raw, isZh);
   if (friendlyError) return friendlyError;
 
   const normTool = ev.tool ? normalizeOpenTvToolName(ev.tool) : '';
